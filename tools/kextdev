@@ -1,0 +1,54 @@
+#!/bin/bash
+# kextdev - fixed privileged operations for PascalGPU (kernel service class: PascalPost).
+# Installed root:wheel 0755 at /usr/local/sbin/kextdev by tools/install-tools.sh.
+# Arguments are only matched against fixed words; nothing is passed to a shell.
+set -euo pipefail
+umask 022
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+unset IFS BASH_ENV ENV CDPATH
+
+readonly H=/Library/PrivilegedHelperTools/PascalGPU
+readonly PPCTL="$H/pascalpostctl"
+readonly BUNDLE=it.xps9560.PascalPost
+readonly LOG=/var/log/kextdev.log
+
+die() { echo "kextdev: $*" >&2; exit 2; }
+trusted() {
+  local f=$1 st
+  [ -f "$f" ] && [ ! -L "$f" ] || die "missing or symlink: $f"
+  st=$(/usr/bin/stat -f '%u %Lp' "$f")
+  case "$st" in "0 755"|"0 555"|"0 700"|"0 500") ;; *) die "untrusted perms ($st): $f";; esac
+}
+run() { trusted "$1"; echo "$(date '+%F %T') uid=${SUDO_UID:-?} $*" >> "$LOG"; "$@"; }
+
+usage() {
+  cat <<'U'
+usage: sudo kextdev <command>
+  status      kext load state + PascalPost status (read-only)
+  ready       reset -> firmware -> scrub -> WPR -> ACR (GPU ready for Vulkan)
+  reset       GPU reset only
+  telemetry   read-only temperature / timer registers
+  cp-status | cp-close
+  install     stage the installed PascalPost.kext (hash-pinned) into OpenCore EFI for next boot
+  unload      kmutil unload PascalPost
+  reboot      restart now
+U
+}
+
+[ "$(/usr/bin/id -u)" = 0 ] || die "run with sudo"
+[ $# -eq 1 ] || { usage; exit 2; }
+case "$1" in
+  status)     /usr/bin/kmutil showloaded --list-only --bundle-identifier "$BUNDLE" 2>/dev/null || true
+              run "$PPCTL" status ;;
+  ready)      run "$PPCTL" ensure-ready ;;
+  reset)      run "$PPCTL" reset ;;
+  telemetry)  run "$PPCTL" telemetry ;;
+  cp-status)  run "$PPCTL" cp-status ;;
+  cp-close)   run "$PPCTL" cp-close ;;
+  install)    run "$H/deploy-efi" ;;
+  unload)     echo "$(date '+%F %T') uid=${SUDO_UID:-?} unload" >> "$LOG"
+              /usr/bin/kmutil unload -b "$BUNDLE" ;;
+  reboot)     echo "$(date '+%F %T') uid=${SUDO_UID:-?} reboot" >> "$LOG"; /sbin/shutdown -r now ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 2 ;;
+esac

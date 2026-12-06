@@ -1,0 +1,11 @@
+# build outputs
+kext/PascalPost/out/
+userspace/pascalpostctl/pascalpostctl
+tests/nvpush_test
+tests/nvmulti_test
+*.o
+*.dSYM/
+# never commit NVIDIA firmware or anything generated from it
+*.bin
+fw_scrubber_01.h
+gr_sw_01.h

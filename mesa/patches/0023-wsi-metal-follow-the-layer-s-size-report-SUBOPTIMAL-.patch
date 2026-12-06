@@ -1,0 +1,65 @@
+From b96afbbaa4ca32e82b80e75e15528d96ebdcab32 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Sun, 6 Dec 2026 19:07:32 +0800
+Subject: [PATCH 23/24] wsi/metal: follow the layer's size, report SUBOPTIMAL
+ after a resize
+
+currentExtent came from CAMetalLayer.drawableSize, which only changes when
+someone sets it, so a resized window kept reporting its old extent and the
+application never recreated its swapchain (the frame was just scaled).
+Report bounds * contentsScale like MoltenVK (falling back to drawableSize
+for a zero-sized layer) and return VK_SUBOPTIMAL_KHR from present when the
+layer no longer matches the swapchain extent.
+
+Tested: Vulkan-Tools cube.c through the Khronos loader on the GTX 1050
+(NVK/PascalPost), window resized 500x500 -> 800x450 -> 500x500 mid-run,
+swapchain recreated each time, 600/600 frames.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/vulkan/wsi/wsi_common_metal.c       |  7 +++++++
+ src/vulkan/wsi/wsi_common_metal_layer.m | 10 +++++++++-
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 734f81b..263d68d 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -337,6 +337,13 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+       chain->extent.width, chain->extent.height,
+       image->base.row_pitches[0]);
+ 
++   /* The window was resized: the frame is still shown (scaled), but tell the
++    * application to recreate the swapchain at the new extent. */
++   uint32_t width = 0, height = 0;
++   wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
++   if (width != chain->extent.width || height != chain->extent.height)
++      return VK_SUBOPTIMAL_KHR;
++
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 6765d2b..eadb289 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -14,7 +14,15 @@
+    uint32_t *width, uint32_t *height)
+ {
+    @autoreleasepool {
+-      CGSize size = [metal_layer drawableSize];
++      /* Follow the layer's on-screen size (bounds in pixels), like MoltenVK:
++       * drawableSize only changes when someone sets it, so a resized window
++       * would otherwise keep reporting its old extent. */
++      CGSize size = metal_layer.bounds.size;
++      const CGFloat scale = metal_layer.contentsScale;
++      size.width *= scale;
++      size.height *= scale;
++      if (size.width < 1 || size.height < 1)
++         size = [metal_layer drawableSize];
+       if (width)
+          *width = size.width;
+       if (height)
+-- 
+2.39.5 (Apple Git-154)
+

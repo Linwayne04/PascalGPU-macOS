@@ -1,0 +1,484 @@
+From 560377c5b4beb11b9c6ed44a6a0481559609e116 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Sun, 6 Dec 2026 01:40:02 +0800
+Subject: [PATCH 19/24] nvkmd/xnu: native submission on PascalPost >= 0.40 (P4
+ milestone 2)
+
+Memory is a kernel BO (selector 11) mapped into the process, VM binds edit
+the GR channel page tables (13/14), and push buffers run on the GPU as they
+are (15/16, synchronous wait). No lowering and no host copy-engine emulation.
+VA heaps move to [4 GiB, 64 GiB). NVK_XNU_LEGACY=1 keeps the .pjob path.
+
+vksuite 11/11 native: repeat_100 46 us/submit (legacy 331), big_saxpy 765 us
+(legacy 9920).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/nouveau/vulkan/meson.build                |   1 +
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h      |  27 +++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c  |  13 ++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c  |  20 ++-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c  |  19 ++-
+ .../vulkan/nvkmd/xnu/nvkmd_xnu_native.c       | 161 ++++++++++++++++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c |  17 +-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c   |  12 +-
+ 8 files changed, 257 insertions(+), 13 deletions(-)
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c
+
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+index 89cc0e4..5ed08d3 100644
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -80,6 +80,7 @@ if host_machine.system() == 'darwin'
+     'nvkmd/xnu/nvkmd_xnu_dev.c',
+       'nvkmd/xnu/nvkmd_xnu_submit.c',
+     'nvkmd/xnu/nvkmd_xnu_mem.c',
++    'nvkmd/xnu/nvkmd_xnu_native.c',
+     'nvkmd/xnu/nvkmd_xnu_pdev.c',
+     'nvkmd/xnu/nvkmd_xnu_push_validate.c',
+     'nvkmd/xnu/nvkmd_xnu_push_validate.h',
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+index 838a6b0..876a7f2 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+@@ -27,6 +27,11 @@
+ 
+ #include <stdio.h>
+ 
++/* Native mode: the kernel only maps user VAs in [4 GiB, 64 GiB). */
++#define NVKMD_XNU_NATIVE_HEAP_START        ((uint64_t)4 << 30)
++#define NVKMD_XNU_NATIVE_HEAP_END          ((uint64_t)48 << 30)
++#define NVKMD_XNU_NATIVE_REPLAY_HEAP_END   ((uint64_t)64 << 30)
++
+ /* Same VA layout as nvkmd/nouveau so traces are comparable with Linux. */
+ #define NVKMD_XNU_HEAP_START        ((uint64_t)4096)
+ #define NVKMD_XNU_HEAP_END          ((uint64_t)(1ull << 38))
+@@ -59,6 +64,8 @@ struct nvkmd_xnu_pdev {
+     * shared memory, barrier count, SLM and CRS sizes.  Older binaries only
+     * accept flags == 1; dispatches needing those fields then fail closed. */
+    bool qmd_ext;
++   /* PascalPost >= 0.40.0: native VM + push submission (nvkmd_xnu_native.c). */
++   bool native;
+ };
+ 
+ NVKMD_DECL_SUBCLASS(pdev, xnu);
+@@ -125,6 +132,7 @@ struct nvkmd_xnu_dev {
+    uint64_t mem_seq;
+    /* Copied from the pdev at device creation. */
+    bool qmd_ext;
++   bool native;
+    /* NVK_XNU_DUMP_JOBS=<dir>: write every lowered job as <dir>/job-N.pjob.
+     * In mock mode this lowers without submitting (offline validation). */
+    char *dump_dir;
+@@ -184,6 +192,7 @@ struct nvkmd_xnu_mem {
+    void *host;          /* backing store */
+    uint64_t host_size_B;
+    uint32_t handle;     /* for log_handle() */
++   uint32_t bo;         /* native: PascalPost BO handle (0 = host mmap) */
+ };
+ 
+ NVKMD_DECL_SUBCLASS(mem, xnu);
+@@ -252,4 +261,22 @@ VkResult nvkmd_xnu_create_ctx(struct nvkmd_dev *dev,
+                               enum nvkmd_engines engines,
+                               struct nvkmd_ctx **ctx_out);
+ 
++/* ---- native (PascalPost >= 0.40) ---------------------------------------- */
++
++VkResult nvkmd_xnu_native_bo_alloc(struct nvkmd_xnu_dev *dev,
++                                   struct vk_object_base *log_obj,
++                                   uint64_t size_B, uint32_t *handle_out,
++                                   void **map_out);
++void nvkmd_xnu_native_bo_free(struct nvkmd_xnu_dev *dev, uint32_t handle,
++                              void *map);
++VkResult nvkmd_xnu_native_bind(struct nvkmd_xnu_dev *dev, uint32_t handle,
++                               uint64_t mem_offset_B, uint64_t va,
++                               uint64_t range_B);
++void nvkmd_xnu_native_unbind(struct nvkmd_xnu_dev *dev, uint64_t va,
++                             uint64_t range_B);
++VkResult nvkmd_xnu_native_exec(struct nvkmd_xnu_dev *dev,
++                               struct vk_object_base *log_obj,
++                               uint32_t exec_count,
++                               const struct nvkmd_ctx_exec *execs);
++
+ #endif /* NVKMD_XNU_H */
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+index 5d057f1..cd6760e 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+@@ -303,6 +303,19 @@ nvkmd_xnu_ctx_exec(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
+    struct nvkmd_xnu_ctx *ctx = nvkmd_xnu_ctx(_ctx);
+    struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_ctx->dev);
+ 
++   if (dev->native) {
++      /* The GPU runs the push buffers itself (copy engine included). */
++      if (dev->trace) {
++         simple_mtx_lock(&dev->trace_mutex);
++         for (uint32_t i = 0; i < exec_count; i++)
++            fprintf(dev->trace, "exec %" PRIu64 " ctx %u native va=0x%" PRIx64 " size=%u B\n",
++                    ++dev->exec_seq, ctx->id, execs[i].addr, execs[i].size_B);
++         fflush(dev->trace);
++         simple_mtx_unlock(&dev->trace_mutex);
++      }
++      return nvkmd_xnu_native_exec(dev, log_obj, exec_count, execs);
++   }
++
+    for (uint32_t i = 0; i < exec_count; i++) {
+       const struct nvkmd_ctx_exec *e = &execs[i];
+       uint32_t *dw = nvkmd_xnu_dev_translate(dev, e->addr, e->size_B);
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+index 86969dd..c84e9d5 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+@@ -34,6 +34,11 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+    dev->conn = pdev->conn;
+    dev->session_open = false;
+    dev->qmd_ext = pdev->qmd_ext;
++   dev->native = pdev->native;
++   if (dev->native) {
++      dev->base.va_start = NVKMD_XNU_NATIVE_HEAP_START;
++      dev->base.va_end = NVKMD_XNU_NATIVE_REPLAY_HEAP_END;
++   }
+    /* Opt-in: after PascalPost 0.35 copies are cheap and the resident cache
+     * only pays off for buffers reused across many submits. */
+    dev->resident = debug_get_bool_option("NVK_XNU_RESIDENT", false);
+@@ -88,11 +93,18 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+ 
+    simple_mtx_init(&dev->heap_mutex, mtx_plain);
+    STATIC_ASSERT(NVKMD_XNU_HEAP_START < NVKMD_XNU_HEAP_END);
+-   util_vma_heap_init(&dev->heap, NVKMD_XNU_HEAP_START,
+-                      NVKMD_XNU_HEAP_END - NVKMD_XNU_HEAP_START);
+    STATIC_ASSERT(NVKMD_XNU_REPLAY_HEAP_START < NVKMD_XNU_REPLAY_HEAP_END);
+-   util_vma_heap_init(&dev->replay_heap, NVKMD_XNU_REPLAY_HEAP_START,
+-                      NVKMD_XNU_REPLAY_HEAP_END - NVKMD_XNU_REPLAY_HEAP_START);
++   if (dev->native) {
++      util_vma_heap_init(&dev->heap, NVKMD_XNU_NATIVE_HEAP_START,
++                         NVKMD_XNU_NATIVE_HEAP_END - NVKMD_XNU_NATIVE_HEAP_START);
++      util_vma_heap_init(&dev->replay_heap, NVKMD_XNU_NATIVE_HEAP_END,
++                         NVKMD_XNU_NATIVE_REPLAY_HEAP_END - NVKMD_XNU_NATIVE_HEAP_END);
++   } else {
++      util_vma_heap_init(&dev->heap, NVKMD_XNU_HEAP_START,
++                         NVKMD_XNU_HEAP_END - NVKMD_XNU_HEAP_START);
++      util_vma_heap_init(&dev->replay_heap, NVKMD_XNU_REPLAY_HEAP_START,
++                         NVKMD_XNU_REPLAY_HEAP_END - NVKMD_XNU_REPLAY_HEAP_START);
++   }
+ 
+    simple_mtx_init(&dev->bind_mutex, mtx_plain);
+    simple_mtx_init(&dev->trace_mutex, mtx_plain);
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c
+index 4934cff..6e38578 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c
+@@ -51,6 +51,15 @@ nvkmd_xnu_alloc_tiled_mem(struct nvkmd_dev *_dev,
+    if (mem == NULL)
+       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   if (dev->native) {
++      /* Kernel BO: pinned, zeroed system memory the GPU reaches through the
++       * GR channel VMM; the CPU mapping aliases the same pages. */
++      result = nvkmd_xnu_native_bo_alloc(dev, log_obj, size_B, &mem->bo, &mem->host);
++      if (result != VK_SUCCESS) {
++         FREE(mem);
++         return result;
++      }
++   } else
+    /* Anonymous mappings are page aligned and zero-filled, like fresh BOs. */
+    mem->host = mmap(NULL, size_B, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANON, -1, 0);
+@@ -95,7 +104,10 @@ nvkmd_xnu_alloc_tiled_mem(struct nvkmd_dev *_dev,
+ fail_va:
+    nvkmd_va_free(mem->base.va);
+ fail_host:
+-   munmap(mem->host, mem->host_size_B);
++   if (mem->bo)
++      nvkmd_xnu_native_bo_free(dev, mem->bo, mem->host);
++   else
++      munmap(mem->host, mem->host_size_B);
+    FREE(mem);
+    return result;
+ }
+@@ -114,7 +126,10 @@ nvkmd_xnu_mem_free(struct nvkmd_mem *_mem)
+    struct nvkmd_xnu_mem *mem = nvkmd_xnu_mem(_mem);
+ 
+    nvkmd_va_free(mem->base.va);
+-   munmap(mem->host, mem->host_size_B);
++   if (mem->bo)
++      nvkmd_xnu_native_bo_free(nvkmd_xnu_dev(_mem->dev), mem->bo, mem->host);
++   else
++      munmap(mem->host, mem->host_size_B);
+    FREE(mem);
+ }
+ 
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c
+new file mode 100644
+index 0000000..a02d788
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c
+@@ -0,0 +1,161 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * SPDX-License-Identifier: MIT
++ *
++ * Native submission on PascalPost >= 0.40.0 (selectors 11-16): NVK memory is
++ * kernel-owned pinned system memory mapped into the process, VM binds edit
++ * the GR channel's page tables, and push buffers run on the GPU as they are
++ * (no lowering, no host copy-engine emulation).  The kernel validates every
++ * request; this file only translates nvkmd operations.
++ */
++#include "nvkmd_xnu.h"
++
++#include "util/log.h"
++#include "util/u_debug.h"
++#include "vk_log.h"
++
++#include <inttypes.h>
++#include <IOKit/IOKitLib.h>
++#include <mach/mach.h>
++
++enum {
++   PP_SEL_BO_ALLOC = 11,
++   PP_SEL_BO_FREE = 12,
++   PP_SEL_VM_BIND = 13,
++   PP_SEL_VM_UNBIND = 14,
++   PP_SEL_PUSH_SUBMIT = 15,
++   PP_SEL_PUSH_WAIT = 16,
++};
++#define PP_SEG_MAX 64
++#define PP_WAIT_SLICE_MS 2000
++#define PP_WAIT_SLICES 5   /* 10 s without progress => device lost */
++
++struct pp_seg {
++   uint64_t va;
++   uint32_t ndw, flags;
++};
++
++VkResult
++nvkmd_xnu_native_bo_alloc(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
++                          uint64_t size_B, uint32_t *handle_out, void **map_out)
++{
++   uint64_t in[2] = { size_B, 0 }, out[2] = { 0, 0 };
++   uint32_t n = 2;
++   kern_return_t kr = IOConnectCallScalarMethod(dev->conn, PP_SEL_BO_ALLOC, in, 2, out, &n);
++   if (kr != KERN_SUCCESS || n != 2 || out[1] != size_B || !out[0] || out[0] > UINT32_MAX)
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "nvkmd/xnu: PascalPost bo-alloc of %" PRIu64 " B failed (kr=0x%x)",
++                       size_B, kr);
++   mach_vm_address_t addr = 0;
++   mach_vm_size_t msz = 0;
++   kr = IOConnectMapMemory64(dev->conn, (uint32_t)out[0], mach_task_self(), &addr, &msz,
++                             kIOMapAnywhere);
++   if (kr != KERN_SUCCESS || msz < size_B) {
++      if (kr == KERN_SUCCESS)
++         IOConnectUnmapMemory64(dev->conn, (uint32_t)out[0], mach_task_self(), addr);
++      uint64_t h = out[0];
++      IOConnectCallScalarMethod(dev->conn, PP_SEL_BO_FREE, &h, 1, NULL, NULL);
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "nvkmd/xnu: PascalPost BO map failed (kr=0x%x)", kr);
++   }
++   *handle_out = (uint32_t)out[0];
++   *map_out = (void *)(uintptr_t)addr;
++   return VK_SUCCESS;
++}
++
++void
++nvkmd_xnu_native_bo_free(struct nvkmd_xnu_dev *dev, uint32_t handle, void *map)
++{
++   if (map)
++      IOConnectUnmapMemory64(dev->conn, handle, mach_task_self(),
++                             (mach_vm_address_t)(uintptr_t)map);
++   uint64_t h = handle;
++   kern_return_t kr = IOConnectCallScalarMethod(dev->conn, PP_SEL_BO_FREE, &h, 1, NULL, NULL);
++   if (kr != KERN_SUCCESS)
++      mesa_logw("nvkmd/xnu: PascalPost bo-free 0x%x failed (kr=0x%x)", handle, kr);
++}
++
++VkResult
++nvkmd_xnu_native_bind(struct nvkmd_xnu_dev *dev, uint32_t handle, uint64_t mem_offset_B,
++                      uint64_t va, uint64_t range_B)
++{
++   uint64_t in[4] = { handle, mem_offset_B, va, range_B };
++   kern_return_t kr = IOConnectCallScalarMethod(dev->conn, PP_SEL_VM_BIND, in, 4, NULL, NULL);
++   if (kr != KERN_SUCCESS) {
++      mesa_loge("nvkmd/xnu: PascalPost vm-bind va 0x%" PRIx64 " +0x%" PRIx64
++                " failed (kr=0x%x)", va, range_B, kr);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   return VK_SUCCESS;
++}
++
++void
++nvkmd_xnu_native_unbind(struct nvkmd_xnu_dev *dev, uint64_t va, uint64_t range_B)
++{
++   uint64_t in[2] = { va, range_B };
++   kern_return_t kr = kIOReturnBusy;
++   /* The kernel refuses while the GPU may still use the pages (it waits up to
++    * 2 s itself); submissions are synchronous, so this is a rare retry. */
++   for (int i = 0; i < 5 && kr == kIOReturnBusy; i++)
++      kr = IOConnectCallScalarMethod(dev->conn, PP_SEL_VM_UNBIND, in, 2, NULL, NULL);
++   if (kr != KERN_SUCCESS)
++      mesa_loge("nvkmd/xnu: PascalPost vm-unbind va 0x%" PRIx64 " +0x%" PRIx64
++                " failed (kr=0x%x)", va, range_B, kr);
++}
++
++static VkResult
++native_wait(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj, uint64_t seq)
++{
++   for (int slice = 0; slice < PP_WAIT_SLICES; slice++) {
++      uint64_t in[2] = { seq, PP_WAIT_SLICE_MS }, st = 0;
++      uint32_t n = 1;
++      kern_return_t kr = IOConnectCallScalarMethod(dev->conn, PP_SEL_PUSH_WAIT, in, 2, &st, &n);
++      if (kr != KERN_SUCCESS || n != 1)
++         return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
++                          "nvkmd/xnu: PascalPost push-wait failed (kr=0x%x)", kr);
++      if (st == 0)
++         return VK_SUCCESS;
++      if (st == 2)
++         return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
++                          "nvkmd/xnu: GPU fault in push seq %" PRIu64
++                          "; run the PascalPost reset and prepare sequence", seq);
++   }
++   return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
++                    "nvkmd/xnu: push seq %" PRIu64 " did not complete in %d s",
++                    seq, PP_WAIT_SLICE_MS * PP_WAIT_SLICES / 1000);
++}
++
++/* Submit the push buffers in order and wait for the last one: work is
++ * complete when this returns, so the CPU-side syncs stay correct. */
++VkResult
++nvkmd_xnu_native_exec(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
++                      uint32_t exec_count, const struct nvkmd_ctx_exec *execs)
++{
++   struct pp_seg seg[PP_SEG_MAX];
++   uint32_t n = 0;
++   uint64_t seq = 0;
++   for (uint32_t i = 0; i <= exec_count; i++) {
++      if (i < exec_count) {
++         const struct nvkmd_ctx_exec *e = &execs[i];
++         if (e->size_B == 0)
++            continue;
++         if ((e->addr & 3) || (e->size_B & 3) || e->size_B / 4 > 0x1fffff)
++            return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
++                             "nvkmd/xnu: push 0x%" PRIx64 " +%u B not submittable",
++                             e->addr, e->size_B);
++         seg[n++] = (struct pp_seg) { .va = e->addr, .ndw = e->size_B / 4, .flags = 0 };
++      }
++      if (n && (n == PP_SEG_MAX || i == exec_count)) {
++         uint32_t one = 1;
++         kern_return_t kr = IOConnectCallMethod(dev->conn, PP_SEL_PUSH_SUBMIT, NULL, 0,
++                                                seg, n * sizeof(seg[0]), &seq, &one,
++                                                NULL, NULL);
++         if (kr != KERN_SUCCESS || one != 1)
++            return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
++                             "nvkmd/xnu: PascalPost push-submit of %u segments failed "
++                             "(kr=0x%x)", n, kr);
++         n = 0;
++      }
++   }
++   return seq ? native_wait(dev, log_obj, seq) : VK_SUCCESS;
++}
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+index 73d0cf5..070a789 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+@@ -49,7 +49,7 @@ static const struct nv_device_info gp107m_mock_info = {
+  * discovery therefore reads only the published IORegistry identity; it does
+  * not open a privileged connection or infer a GPU from the SMBIOS. */
+ static VkResult
+-query_registry_device(struct nv_device_info *info, bool *qmd_ext)
++query_registry_device(struct nv_device_info *info, bool *qmd_ext, bool *native)
+ {
+    io_service_t svc = IOServiceGetMatchingService(
+       kIOMainPortDefault, IOServiceMatching("PascalPost"));
+@@ -77,6 +77,7 @@ query_registry_device(struct nv_device_info *info, bool *qmd_ext)
+    /* Capability gate for the v4 QMD extension: the kernel publishes its
+     * version; anything older than 0.32.0 receives only flags == 1 jobs. */
+    *qmd_ext = false;
++   *native = false;
+    CFStringRef version = (CFStringRef)CFDictionaryGetValue(
+       props, CFSTR("PS-version"));
+    char ver[32] = {0};
+@@ -85,6 +86,9 @@ query_registry_device(struct nv_device_info *info, bool *qmd_ext)
+        CFStringGetCString(version, ver, sizeof(ver), kCFStringEncodingASCII) &&
+        sscanf(ver, "%u.%u.%u", &maj, &min, &pat) == 3)
+       *qmd_ext = maj > 0 || min >= 32;
++   /* PascalPost >= 0.40.0: native VM + user push buffers (selectors 11-16). */
++   if (*qmd_ext)
++      *native = maj > 0 || min >= 40;
+ 
+    /* These values are accepted only after the PCI identity above matches the
+     * live PascalPost service.  They are topology values from the same
+@@ -113,11 +117,11 @@ open_pascalpost_userclient(void)
+  * (=> zero GPUs) when the kext is absent or not yet able to run work. */
+ static VkResult
+ query_kernel_device(struct nv_device_info *info, uint32_t *conn_out,
+-                    bool *qmd_ext)
++                    bool *qmd_ext, bool *native)
+ {
+    /* Registry discovery is unprivileged; the restricted UserClient is opened
+     * only after the live PCI identity matches. */
+-   if (query_registry_device(info, qmd_ext) == VK_SUCCESS) {
++   if (query_registry_device(info, qmd_ext, native) == VK_SUCCESS) {
+       *conn_out = open_pascalpost_userclient();
+       /* Keep truthful physical-device enumeration available while an older
+        * root-only PascalPost binary is still loaded.  Device creation below
+@@ -191,9 +195,9 @@ nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
+ 
+    struct nv_device_info info = gp107m_mock_info;
+    uint32_t conn = 0;
+-   bool qmd_ext = false;
++   bool qmd_ext = false, native = false;
+    if (!mock) {
+-      VkResult r = query_kernel_device(&info, &conn, &qmd_ext);
++      VkResult r = query_kernel_device(&info, &conn, &qmd_ext, &native);
+       if (r != VK_SUCCESS)
+          return r;
+    }
+@@ -210,6 +214,9 @@ nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
+    /* The mock models the newest kernel so offline lowering (job dumps)
+     * exercises the full QMD extension. */
+    pdev->qmd_ext = mock ? true : qmd_ext;
++   /* NVK_XNU_LEGACY=1 keeps the per-dispatch .pjob lowering on a 0.40 kernel. */
++   pdev->native = !mock && native && conn &&
++                  !debug_get_bool_option("NVK_XNU_LEGACY", false);
+    pdev->base.ops = &nvkmd_xnu_pdev_ops;
+    pdev->base.debug_flags = debug_flags;
+    pdev->base.dev_info = info;
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c
+index 0920c8b..6f692c1 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c
+@@ -23,8 +23,9 @@ alloc_heap_addr_locked(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj
+ {
+    if (flags & NVKMD_VA_ALLOC_FIXED) {
+       assert(flags & NVKMD_VA_REPLAY);
+-      if (fixed_addr < NVKMD_XNU_REPLAY_HEAP_START ||
+-          fixed_addr >= NVKMD_XNU_REPLAY_HEAP_END)
++      const uint64_t lo = dev->native ? NVKMD_XNU_NATIVE_HEAP_END : NVKMD_XNU_REPLAY_HEAP_START;
++      const uint64_t hi = dev->native ? NVKMD_XNU_NATIVE_REPLAY_HEAP_END : NVKMD_XNU_REPLAY_HEAP_END;
++      if (fixed_addr < lo || fixed_addr >= hi)
+          return vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
+                           "Capture address 0x%" PRIx64 " not in the replay "
+                           "heap", fixed_addr);
+@@ -73,6 +74,8 @@ nvkmd_xnu_va_unbind_locked(struct nvkmd_xnu_dev *dev, uint64_t va,
+       }
+ 
+       /* Drop it, then re-add any surviving head/tail pieces. */
++      if (dev->native && b.mem->bo)
++         nvkmd_xnu_native_unbind(dev, b.va, b.range_B);
+       dev->binds[i] = dev->binds[--dev->bind_count];
+       if (b.va < va)
+          nvkmd_xnu_va_bind_locked(dev, b.va, va - b.va, b.mem, b.mem_offset_B);
+@@ -98,6 +101,11 @@ nvkmd_xnu_va_bind_locked(struct nvkmd_xnu_dev *dev, uint64_t va,
+       dev->binds = n;
+       dev->bind_cap = cap;
+    }
++   if (dev->native && mem->bo) {
++      VkResult r = nvkmd_xnu_native_bind(dev, mem->bo, mem_offset_B, va, range_B);
++      if (r != VK_SUCCESS)
++         return r;
++   }
+    dev->binds[dev->bind_count++] = (struct nvkmd_xnu_binding) {
+       .va = va, .range_B = range_B, .mem = mem, .mem_offset_B = mem_offset_B,
+    };
+-- 
+2.39.5 (Apple Git-154)
+

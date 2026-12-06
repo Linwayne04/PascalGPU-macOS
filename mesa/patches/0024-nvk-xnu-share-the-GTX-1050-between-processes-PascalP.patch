@@ -1,0 +1,629 @@
+From b8105a65f09fccb11786581e54b37ad731287f16 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 7 Dec 2026 00:41:39 +0800
+Subject: [PATCH 24/24] nvk/xnu: share the GTX 1050 between processes
+ (PascalPost 0.42)
+
+- nvkmd: optional ctx set_restore op; NVK hands it the init push plus the
+  full queue state, followed by shader/constant/texture-header/sampler/
+  texture-data/SKED cache invalidations. The xnu backend keeps it in a
+  mapped BO and prepends it as segment 0 (flag bit 1) on PascalPost >= 0.42;
+  the kernel skips it unless another client used GR since.
+- Split execs hold the channel (bit 2) and mark later batches as
+  continuations (bit 3); whole execs are serialized per process, since all
+  ctxs share one kernel context.
+- Busy from the kernel is retried with backoff (60 s safety net; the kernel
+  fails hung clients closed).
+- Opening the session waits for another process that is opening it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/nouveau/vulkan/nvk_queue.c                | 95 +++++++++++++++++++
+ src/nouveau/vulkan/nvk_queue.h                |  5 +
+ src/nouveau/vulkan/nvkmd/nvkmd.h              | 18 ++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h      | 11 ++-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c  | 46 ++++++++-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c  | 28 ++++--
+ .../vulkan/nvkmd/xnu/nvkmd_xnu_native.c       | 87 ++++++++++++++---
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c | 16 +++-
+ 8 files changed, 281 insertions(+), 25 deletions(-)
+
+diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
+index 31613f2..a297e22 100644
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -15,6 +15,8 @@
+ #include "nv_push_cl9097.h"
+ #include "nv_push_cl90b5.h"
+ #include "nv_push_cla0c0.h"
++#include "nv_push_cla097.h"
++#include "nv_push_clb1c0.h"
+ #include "cla1c0.h"
+ #include "nv_push_clc3c0.h"
+ #include "nv_push_clc397.h"
+@@ -36,6 +38,79 @@ nvk_queue_state_finish(struct nvk_device *dev,
+       nvkmd_mem_unref(qs->slm.mem);
+ }
+ 
++/* Hand the backend the words that re-create this queue's GPU state: the
++ * context init push followed by the (full, not incremental) queue state. */
++static VkResult
++nvk_queue_set_restore(struct nvk_queue *queue, const struct nv_push *state)
++{
++   if (queue->exec_ctx == NULL || queue->restore_init == NULL)
++      return VK_SUCCESS;
++
++   const struct nvk_device *dev = nvk_queue_device(queue);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   /* The preamble only runs when another client used the GR channel since
++    * our last submit: its shaders, constants, texture headers and samplers
++    * may still sit in GR's caches (the kernel only flushes the MMU TLB on a
++    * context switch), so drop them after restoring our state. */
++   uint32_t inv_data[32];
++   struct nv_push inv;
++   nv_push_init(&inv, inv_data, ARRAY_SIZE(inv_data));
++   struct nv_push *p = &inv;
++   if (queue->engines & NVKMD_ENGINE_3D) {
++      P_IMMD(p, NVA097, WAIT_FOR_IDLE, 0);
++      P_IMMD(p, NVA097, INVALIDATE_SHADER_CACHES, {
++         .instruction = INSTRUCTION_TRUE,
++         .data = DATA_TRUE,
++         .constant = CONSTANT_TRUE,
++         .flush_data = FLUSH_DATA_TRUE,
++      });
++      P_IMMD(p, NV9097, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {
++         .lines = LINES_ALL
++      });
++      P_IMMD(p, NV9097, INVALIDATE_SAMPLER_CACHE_NO_WFI, {
++         .lines = LINES_ALL
++      });
++      P_IMMD(p, NVA097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
++         .lines = LINES_ALL
++      });
++   }
++   if (queue->engines & NVKMD_ENGINE_COMPUTE) {
++      P_IMMD(p, NVA0C0, INVALIDATE_SHADER_CACHES, {
++         .instruction = INSTRUCTION_TRUE,
++         .data = DATA_TRUE,
++         .constant = CONSTANT_TRUE,
++         .flush_data = FLUSH_DATA_TRUE,
++      });
++      if (pdev->info.cls_compute >= MAXWELL_COMPUTE_B)
++         P_IMMD(p, NVB1C0, INVALIDATE_SKED_CACHES, 0);
++      P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, {
++         .lines = LINES_ALL
++      });
++      P_IMMD(p, NVA0C0, INVALIDATE_SAMPLER_CACHE_NO_WFI, {
++         .lines = LINES_ALL
++      });
++      P_IMMD(p, NVA0C0, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
++         .lines = LINES_ALL
++      });
++   }
++   const uint32_t inv_dw = nv_push_dw_count(&inv);
++
++   const uint32_t state_dw = state ? nv_push_dw_count(state) : 0;
++   const uint32_t total = queue->restore_init_dw + state_dw + inv_dw;
++   uint32_t *dw = malloc(total * sizeof(*dw));
++   if (dw == NULL)
++      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++   memcpy(dw, queue->restore_init, queue->restore_init_dw * sizeof(*dw));
++   if (state_dw)
++      memcpy(dw + queue->restore_init_dw, state->start, state_dw * sizeof(*dw));
++   memcpy(dw + queue->restore_init_dw + state_dw, inv_data, inv_dw * sizeof(*dw));
++   VkResult result = nvkmd_ctx_set_restore(queue->exec_ctx, &queue->vk.base,
++                                           dw, total);
++   free(dw);
++   return result;
++}
++
+ static VkResult
+ nvk_queue_state_update(struct nvk_queue *queue,
+                        struct nvk_queue_state *qs)
+@@ -164,6 +239,11 @@ nvk_queue_state_update(struct nvk_queue *queue,
+       }
+    }
+ 
++   /* The push above always describes the whole queue state. */
++   VkResult result = nvk_queue_set_restore(queue, p);
++   if (result != VK_SUCCESS)
++      return result;
++
+    return nvk_queue_push(queue, p);
+ }
+ 
+@@ -382,6 +462,17 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
+          return result;
+    }
+ 
++   free(queue->restore_init);
++   queue->restore_init_dw = nv_push_dw_count(p);
++   queue->restore_init = malloc(queue->restore_init_dw * sizeof(uint32_t));
++   if (queue->restore_init == NULL)
++      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++   memcpy(queue->restore_init, push_data,
++          queue->restore_init_dw * sizeof(uint32_t));
++   result = nvk_queue_set_restore(queue, NULL);
++   if (result != VK_SUCCESS)
++      return result;
++
+    return nvk_queue_push(queue, &push);
+ }
+ 
+@@ -486,6 +577,8 @@ nvk_queue_init(struct nvk_device *dev, struct nvk_queue *queue,
+    return VK_SUCCESS;
+ 
+ fail_push_stream:
++   free(queue->restore_init);
++   queue->restore_init = NULL;
+    nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
+    nvk_mem_stream_finish(dev, &queue->push_stream);
+ fail_bind_ctx:
+@@ -514,6 +607,8 @@ nvk_queue_finish(struct nvk_device *dev, struct nvk_queue *queue)
+       nvkmd_mem_unref(queue->draw_cb0);
+    }
+    nvk_queue_state_finish(dev, &queue->state);
++   free(queue->restore_init);
++   queue->restore_init = NULL;
+    if (queue->bind_ctx != NULL)
+       nvkmd_ctx_destroy(queue->bind_ctx);
+    if (queue->exec_ctx != NULL)
+diff --git a/src/nouveau/vulkan/nvk_queue.h b/src/nouveau/vulkan/nvk_queue.h
+index 1aba823..de3cab5 100644
+--- a/src/nouveau/vulkan/nvk_queue.h
++++ b/src/nouveau/vulkan/nvk_queue.h
+@@ -51,6 +51,11 @@ struct nvk_queue {
+ 
+    /* CB0 for all draw commands on this queue */
+    struct nvkmd_mem *draw_cb0;
++
++   /* Context init push, kept so the backend can replay it together with
++    * the current queue state (nvkmd_ctx_set_restore). */
++   uint32_t *restore_init;
++   uint32_t restore_init_dw;
+ };
+ 
+ static inline struct nvk_device *
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index 3df18ba..86c75cb 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -338,6 +338,14 @@ struct nvkmd_ctx_ops {
+    /* Implies flush() */
+    VkResult (*sync)(struct nvkmd_ctx *ctx,
+                     struct vk_object_base *log_obj);
++
++   /* Optional.  Push words that re-create this context's GPU state (class
++    * init plus the current queue state).  A backend that shares one hardware
++    * context between clients replays them when another client ran in
++    * between.  Called whenever the state changes; NULL = not needed. */
++   VkResult (*set_restore)(struct nvkmd_ctx *ctx,
++                           struct vk_object_base *log_obj,
++                           const uint32_t *dw, uint32_t dw_count);
+ };
+ 
+ struct nvkmd_ctx {
+@@ -572,6 +580,16 @@ nvkmd_ctx_wait(struct nvkmd_ctx *ctx,
+    return ctx->ops->wait(ctx, log_obj, wait_count, waits);
+ }
+ 
++static inline VkResult MUST_CHECK
++nvkmd_ctx_set_restore(struct nvkmd_ctx *ctx,
++                      struct vk_object_base *log_obj,
++                      const uint32_t *dw, uint32_t dw_count)
++{
++   if (ctx->ops->set_restore == NULL)
++      return VK_SUCCESS;
++   return ctx->ops->set_restore(ctx, log_obj, dw, dw_count);
++}
++
+ static inline VkResult MUST_CHECK
+ nvkmd_ctx_exec(struct nvkmd_ctx *ctx,
+                struct vk_object_base *log_obj,
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+index 8819183..dc3bc5b 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+@@ -68,6 +68,9 @@ struct nvkmd_xnu_pdev {
+    bool native;
+    /* The kernel has one GPU VA space per connection: one native dev at a time. */
+    uint32_t native_devs;
++   /* PascalPost >= 0.42.0: several clients share the GR channel; each submit
++    * carries a state-restore preamble the kernel runs after a client switch. */
++   bool ctx_restore;
+ };
+ 
+ NVKMD_DECL_SUBCLASS(pdev, xnu);
+@@ -136,6 +139,7 @@ struct nvkmd_xnu_dev {
+    /* Copied from the pdev at device creation. */
+    bool qmd_ext;
+    bool native;
++   bool pdev_ctx_restore;   /* PascalPost >= 0.42.0 */
+    /* NVK_XNU_DUMP_JOBS=<dir>: write every lowered job as <dir>/job-N.pjob.
+     * In mock mode this lowers without submitting (offline validation). */
+    char *dump_dir;
+@@ -254,6 +258,11 @@ struct nvkmd_xnu_ctx {
+    enum nvkmd_engines engines;
+    uint32_t id;
+    struct nvkmd_xnu_ce_state ce;
++
++   /* native, PascalPost >= 0.42.0: state-restore preamble (two halves, the
++    * live one at restore_off; restore_dw = 0 while there is none) */
++   struct nvkmd_mem *restore_mem;
++   uint32_t restore_off, restore_dw;
+ };
+ 
+ void nvkmd_xnu_ce_method(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ce_state *ce,
+@@ -279,7 +288,7 @@ VkResult nvkmd_xnu_native_bind(struct nvkmd_xnu_dev *dev, uint32_t handle,
+                                uint64_t range_B, uint8_t pte_kind);
+ VkResult nvkmd_xnu_native_unbind(struct nvkmd_xnu_dev *dev, uint64_t va,
+                                  uint64_t range_B);
+-VkResult nvkmd_xnu_native_exec(struct nvkmd_xnu_dev *dev,
++VkResult nvkmd_xnu_native_exec(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ctx *ctx,
+                                struct vk_object_base *log_obj,
+                                uint32_t exec_count,
+                                const struct nvkmd_ctx_exec *execs);
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+index cd6760e..c996771 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+@@ -17,6 +17,7 @@
+ 
+ #include <inttypes.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ /* QMD v2.1 field positions (Pascal; NAK uses clc0c0 QMDV02_01 for Pascal).
+  * Same MW() convention as nvk_sampler.c. */
+@@ -279,7 +280,47 @@ nvkmd_xnu_create_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
+ static void
+ nvkmd_xnu_ctx_destroy(struct nvkmd_ctx *_ctx)
+ {
+-   FREE(nvkmd_xnu_ctx(_ctx));
++   struct nvkmd_xnu_ctx *ctx = nvkmd_xnu_ctx(_ctx);
++   if (ctx->restore_mem != NULL)
++      nvkmd_mem_unref(ctx->restore_mem);
++   FREE(ctx);
++}
++
++#define RESTORE_HALF_B (32u * 1024u)
++
++/* Native, PascalPost >= 0.42.0: keep the state-restore preamble in a mapped
++ * buffer; nvkmd_xnu_native_exec puts it in front of every submit and the
++ * kernel runs it only after another client used the GR channel.  Execs are
++ * synchronous, so the half not referenced by the last submit can be rewritten
++ * in place; alternate halves anyway. */
++static VkResult
++nvkmd_xnu_ctx_set_restore(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
++                          const uint32_t *dw, uint32_t dw_count)
++{
++   struct nvkmd_xnu_ctx *ctx = nvkmd_xnu_ctx(_ctx);
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_ctx->dev);
++   const struct nvkmd_xnu_pdev *pdev = nvkmd_xnu_pdev(_ctx->dev->pdev);
++
++   if (!dev->native || !pdev->ctx_restore)
++      return VK_SUCCESS;
++   if (dw_count == 0 || dw_count * 4 > RESTORE_HALF_B)
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "nvkmd/xnu: state-restore preamble of %u dwords", dw_count);
++
++   if (ctx->restore_mem == NULL) {
++      VkResult r = nvkmd_dev_alloc_mapped_mem(_ctx->dev, log_obj, 2 * RESTORE_HALF_B,
++                                              0, NVKMD_MEM_GART, NVKMD_MEM_MAP_WR,
++                                              &ctx->restore_mem);
++      if (r != VK_SUCCESS)
++         return r;
++      ctx->restore_off = RESTORE_HALF_B;
++   }
++
++   const uint32_t off = ctx->restore_off ^ RESTORE_HALF_B;
++   memcpy((uint8_t *)ctx->restore_mem->map + off, dw, dw_count * 4);
++   ctx->restore_off = off;
++   ctx->restore_dw = dw_count;
++   return VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -313,7 +354,7 @@ nvkmd_xnu_ctx_exec(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
+          fflush(dev->trace);
+          simple_mtx_unlock(&dev->trace_mutex);
+       }
+-      return nvkmd_xnu_native_exec(dev, log_obj, exec_count, execs);
++      return nvkmd_xnu_native_exec(dev, ctx, log_obj, exec_count, execs);
+    }
+ 
+    for (uint32_t i = 0; i < exec_count; i++) {
+@@ -417,4 +458,5 @@ const struct nvkmd_ctx_ops nvkmd_xnu_ctx_ops = {
+    .signal = nvkmd_xnu_ctx_signal,
+    .flush = nvkmd_xnu_ctx_flush,
+    .sync = nvkmd_xnu_ctx_sync,
++   .set_restore = nvkmd_xnu_ctx_set_restore,
+ };
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+index 67f1d55..6d6eb04 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+@@ -15,6 +15,7 @@
+ #include <inttypes.h>
+ #include <IOKit/IOKitLib.h>
+ #include <stdlib.h>
++#include <unistd.h>
+ #include <string.h>
+ 
+ /* Error exit of nvkmd_xnu_create_dev once the native-dev slot is taken. */
+@@ -45,6 +46,7 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+    dev->session_open = false;
+    dev->qmd_ext = pdev->qmd_ext;
+    dev->native = pdev->native;
++   dev->pdev_ctx_restore = pdev->ctx_restore;
+    if (dev->native && p_atomic_inc_return(&pdev->native_devs) > 1) {
+       p_atomic_dec(&pdev->native_devs);
+       FREE(dev);
+@@ -90,16 +92,30 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+                           "nvkmd/xnu: PascalPost session is blocked after a GPU "
+                           "fault; run the PascalPost reset and prepare sequence");
+       }
+-      if (st[0] != 1) {
++      /* PascalPost >= 0.42 serves several processes: if another one is
++       * opening the session right now, selector 6 returns Busy; wait for it
++       * (up to 30 s) and reuse its session instead of failing. */
++      for (int tries = 0; st[0] != 1 && tries < 300; tries++) {
+          uint64_t out[2] = {0, 0};
+          uint32_t out_count = 2;
+          kr = IOConnectCallScalarMethod(pdev->conn, 6, NULL, 0, out, &out_count);
+-         if (kr != KERN_SUCCESS || out_count != 2 || out[0] != 1) {
+-            dev_create_fail_free(pdev, dev);
+-            return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
+-                             "nvkmd/xnu: PascalPost compute session unavailable "
+-                             "(kr=0x%x); the GPU may need the prepare sequence", kr);
++         if (kr == KERN_SUCCESS && out_count == 2 && out[0] == 1) {
++            st[0] = 1;
++            break;
+          }
++         if (kr != kIOReturnBusy)
++            break;
++         usleep(100 * 1000);
++         st_count = 4;
++         if (IOConnectCallScalarMethod(pdev->conn, 9, NULL, 0, st, &st_count) != KERN_SUCCESS ||
++             st_count != 4 || st[0] == 2)
++            break;
++      }
++      if (st[0] != 1) {
++         dev_create_fail_free(pdev, dev);
++         return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                          "nvkmd/xnu: PascalPost compute session unavailable "
++                          "(kr=0x%x); the GPU may need the prepare sequence", kr);
+       }
+       dev->session_open = true;
+    }
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c
+index 54c15b6..6604653 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_native.c
+@@ -18,6 +18,7 @@
+ #include <IOKit/IOKitLib.h>
+ #include <mach/mach.h>
+ #include <string.h>
++#include <time.h>
+ 
+ enum {
+    PP_SEL_BO_ALLOC = 11,
+@@ -30,6 +31,13 @@ enum {
+ #define PP_SEG_MAX 64
+ #define PP_WAIT_SLICE_MS 2000
+ #define PP_WAIT_SLICES 5   /* 10 s without progress => device lost */
++/* Safety net only: the kernel fails a hung client closed (hold lapse, 10 s
++ * stall limit -> NotReady/Aborted), but one wait may legitimately span a
++ * hold (<= 10 s), the drain after it (<= 10 s) and other waiters' turns. */
++#define PP_BUSY_MS 60000
++#define PP_SEG_HOLD 4u     /* PascalPost >= 0.42.0, segment 0: more batches follow */
++#define PP_SEG_CONT 8u     /* PascalPost >= 0.42.0, segment 0: a later batch of a split exec;
++                            * refused (Aborted) if our hold lapsed in between */
+ 
+ struct pp_seg {
+    uint64_t va;
+@@ -133,10 +141,19 @@ native_wait(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj, uint64_t
+                     seq, PP_WAIT_SLICE_MS * PP_WAIT_SLICES / 1000);
+ }
+ 
++static uint64_t
++native_now_ms(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
+ static VkResult
+ native_submit(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+               const struct pp_seg *seg, uint32_t n, uint64_t *seq)
+ {
++   const uint64_t t0 = native_now_ms();
+    for (int attempt = 0;; attempt++) {
+       uint32_t one = 1;
+       uint64_t s = 0;
+@@ -146,9 +163,11 @@ native_submit(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+          *seq = s;
+          return VK_SUCCESS;
+       }
+-      /* Busy: GPFIFO or in-flight fence window full.  Drain what this exec
+-       * already queued, then retry; anything else is fatal. */
+-      if (kr != kIOReturnBusy || attempt >= 8)
++      /* Busy: GPFIFO or in-flight fence window full, or (0.42.0) another
++       * client still owns the GR channel (running work or a split command
++       * buffer).  Drain what this exec already queued, back off and retry;
++       * the kernel fails a hung client closed, so this is bounded. */
++      if (kr != kIOReturnBusy || native_now_ms() - t0 > PP_BUSY_MS)
+          return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
+                           "nvkmd/xnu: PascalPost push-submit of %u segments failed "
+                           "(kr=0x%x)", n, kr);
+@@ -157,6 +176,10 @@ native_submit(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+          if (r != VK_SUCCESS)
+             return r;
+       }
++      if (attempt > 0) {
++         struct timespec d = { 0, (attempt < 20 ? 100 : 1000) * 1000 };
++         nanosleep(&d, NULL);
++      }
+    }
+ }
+ 
+@@ -164,13 +187,46 @@ native_submit(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+  * complete when this returns, so the CPU-side syncs stay correct.  A batch
+  * (one kernel fence) never ends inside an incomplete chain: the kernel's
+  * fence trailer would otherwise land in the middle of a method. */
++/* Every nvkmd ctx of the process (all queues of all VkDevices plus the
++ * upload queue) shares one PascalPost connection and so one kernel context:
++ * serialize whole execs, so no other ctx submits between the batches of a
++ * split exec (the kernel would refuse it while we hold the channel). */
++static simple_mtx_t native_exec_mutex = SIMPLE_MTX_INITIALIZER;
++
++static VkResult native_exec_locked(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ctx *ctx,
++                                   struct vk_object_base *log_obj, uint32_t exec_count,
++                                   const struct nvkmd_ctx_exec *execs);
++
+ VkResult
+-nvkmd_xnu_native_exec(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
++nvkmd_xnu_native_exec(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ctx *ctx,
++                      struct vk_object_base *log_obj,
+                       uint32_t exec_count, const struct nvkmd_ctx_exec *execs)
++{
++   simple_mtx_lock(&native_exec_mutex);
++   VkResult r = native_exec_locked(dev, ctx, log_obj, exec_count, execs);
++   simple_mtx_unlock(&native_exec_mutex);
++   return r;
++}
++
++static VkResult
++native_exec_locked(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ctx *ctx,
++                   struct vk_object_base *log_obj,
++                   uint32_t exec_count, const struct nvkmd_ctx_exec *execs)
+ {
+    struct pp_seg seg[PP_SEG_MAX];
+-   uint32_t n = 0, cut = 0;   /* cut: segments up to here end on a complete exec */
++   /* PascalPost >= 0.42.0: segment 0 of every submit is this context's
++    * state-restore preamble (flag bit 1); the kernel skips it unless another
++    * client used the GR channel since our last submit. */
++   const uint32_t base = (ctx != NULL && ctx->restore_dw) ? 1 : 0;
++   if (base) {
++      seg[0] = (struct pp_seg) {
++         .va = ctx->restore_mem->va->addr + ctx->restore_off,
++         .ndw = ctx->restore_dw, .flags = 2u,
++      };
++   }
++   uint32_t n = base, cut = base;   /* cut: segments up to here end on a complete exec */
+    uint64_t seq = 0;
++   bool split = false;              /* an earlier batch of this exec was submitted */
+    for (uint32_t i = 0; i < exec_count; i++) {
+       const struct nvkmd_ctx_exec *e = &execs[i];
+       if (e->size_B == 0)
+@@ -180,16 +236,23 @@ nvkmd_xnu_native_exec(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+                           "nvkmd/xnu: push 0x%" PRIx64 " +%u B not submittable",
+                           e->addr, e->size_B);
+       if (n == PP_SEG_MAX) {
+-         if (cut == 0)
++         if (cut == base)
+             return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
+                              "nvkmd/xnu: incomplete push chain longer than %u segments",
+-                             PP_SEG_MAX);
++                             PP_SEG_MAX - base);
++         /* 0.42.0: hold the channel until the last batch, so no other
++          * client runs (and clobbers GR state) in the middle of this exec */
++         const uint32_t f0 = seg[0].flags;
++         if (dev->pdev_ctx_restore)
++            seg[0].flags |= PP_SEG_HOLD | (split ? PP_SEG_CONT : 0);
+          VkResult r = native_submit(dev, log_obj, seg, cut, &seq);
++         seg[0].flags = f0;
+          if (r != VK_SUCCESS)
+             return r;
+-         memmove(seg, seg + cut, (n - cut) * sizeof(seg[0]));
+-         n -= cut;
+-         cut = 0;
++         split = true;
++         memmove(seg + base, seg + cut, (n - cut) * sizeof(seg[0]));
++         n = base + (n - cut);
++         cut = base;
+       }
+       seg[n++] = (struct pp_seg) {
+          .va = e->addr, .ndw = e->size_B / 4,
+@@ -198,7 +261,9 @@ nvkmd_xnu_native_exec(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+       if (!e->incomplete)
+          cut = n;
+    }
+-   if (n) {
++   if (n > base) {
++      if (split && dev->pdev_ctx_restore)
++         seg[0].flags |= PP_SEG_CONT;
+       VkResult r = native_submit(dev, log_obj, seg, n, &seq);
+       if (r != VK_SUCCESS)
+          return r;
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+index 61d09e5..46e51be 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+@@ -49,7 +49,8 @@ static const struct nv_device_info gp107m_mock_info = {
+  * discovery therefore reads only the published IORegistry identity; it does
+  * not open a privileged connection or infer a GPU from the SMBIOS. */
+ static VkResult
+-query_registry_device(struct nv_device_info *info, bool *qmd_ext, bool *native)
++query_registry_device(struct nv_device_info *info, bool *qmd_ext, bool *native,
++                      bool *ctx_restore)
+ {
+    io_service_t svc = IOServiceGetMatchingService(
+       kIOMainPortDefault, IOServiceMatching("PascalPost"));
+@@ -78,6 +79,7 @@ query_registry_device(struct nv_device_info *info, bool *qmd_ext, bool *native)
+     * version; anything older than 0.32.0 receives only flags == 1 jobs. */
+    *qmd_ext = false;
+    *native = false;
++   *ctx_restore = false;
+    CFStringRef version = (CFStringRef)CFDictionaryGetValue(
+       props, CFSTR("PS-version"));
+    char ver[32] = {0};
+@@ -89,6 +91,9 @@ query_registry_device(struct nv_device_info *info, bool *qmd_ext, bool *native)
+    /* PascalPost >= 0.40.0: native VM + user push buffers (selectors 11-16). */
+    if (*qmd_ext)
+       *native = maj > 0 || min >= 40;
++   /* PascalPost >= 0.42.0: per-client address spaces on a shared channel. */
++   if (*native)
++      *ctx_restore = maj > 0 || min >= 42;
+ 
+    /* These values are accepted only after the PCI identity above matches the
+     * live PascalPost service.  They are topology values from the same
+@@ -117,11 +122,11 @@ open_pascalpost_userclient(void)
+  * (=> zero GPUs) when the kext is absent or not yet able to run work. */
+ static VkResult
+ query_kernel_device(struct nv_device_info *info, uint32_t *conn_out,
+-                    bool *qmd_ext, bool *native)
++                    bool *qmd_ext, bool *native, bool *ctx_restore)
+ {
+    /* Registry discovery is unprivileged; the restricted UserClient is opened
+     * only after the live PCI identity matches. */
+-   if (query_registry_device(info, qmd_ext, native) == VK_SUCCESS) {
++   if (query_registry_device(info, qmd_ext, native, ctx_restore) == VK_SUCCESS) {
+       *conn_out = open_pascalpost_userclient();
+       /* Keep truthful physical-device enumeration available while an older
+        * root-only PascalPost binary is still loaded.  Device creation below
+@@ -195,9 +200,9 @@ nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
+ 
+    struct nv_device_info info = gp107m_mock_info;
+    uint32_t conn = 0;
+-   bool qmd_ext = false, native = false;
++   bool qmd_ext = false, native = false, ctx_restore = false;
+    if (!mock) {
+-      VkResult r = query_kernel_device(&info, &conn, &qmd_ext, &native);
++      VkResult r = query_kernel_device(&info, &conn, &qmd_ext, &native, &ctx_restore);
+       if (r != VK_SUCCESS)
+          return r;
+    }
+@@ -217,6 +222,7 @@ nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
+    /* NVK_XNU_LEGACY=1 keeps the per-dispatch .pjob lowering on a 0.40 kernel. */
+    pdev->native = !mock && native && conn &&
+                   !debug_get_bool_option("NVK_XNU_LEGACY", false);
++   pdev->ctx_restore = pdev->native && ctx_restore;
+    pdev->base.ops = &nvkmd_xnu_pdev_ops;
+    pdev->base.debug_flags = debug_flags;
+    pdev->base.dev_info = info;
+-- 
+2.39.5 (Apple Git-154)
+

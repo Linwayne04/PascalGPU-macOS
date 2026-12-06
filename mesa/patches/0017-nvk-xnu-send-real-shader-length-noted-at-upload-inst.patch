@@ -1,0 +1,189 @@
+From b311b8ac17b4aea5b9958305be9e16d12a2bee3c Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Sat, 5 Dec 2026 23:32:30 +0800
+Subject: [PATCH 17/24] nvk/xnu: send real shader length (noted at upload)
+ instead of heap remainder
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/nouveau/vulkan/nvk_shader.c               | 10 +++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h      |  7 +++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_code.h | 17 +++++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c  | 44 +++++++++++++++++++
+ .../vulkan/nvkmd/xnu/nvkmd_xnu_submit.c       |  7 ++-
+ 5 files changed, 84 insertions(+), 1 deletion(-)
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_code.h
+
+diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+index 0afbf39..dc610f9 100644
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -24,6 +24,10 @@
+ #include "compiler/spirv/nir_spirv.h"
+ 
+ #include "util/mesa-sha1.h"
++#include "util/detect_os.h"
++#if DETECT_OS_APPLE
++#include "nvkmd/xnu/nvkmd_xnu_code.h"
++#endif
+ #include "util/u_debug.h"
+ 
+ #include "cla097.h"
+@@ -596,6 +600,12 @@ nvk_shader_upload(struct nvk_device *dev, struct nvk_shader *shader)
+          shader->hdr_addr -= heap_base_addr;
+       }
+       shader->data_addr = shader->upload_addr + data_offset;
++#if DETECT_OS_APPLE
++      /* The PascalPost transport needs the real program length; the QMD
++       * only carries the program offset. */
++      nvkmd_xnu_note_code(dev->nvkmd, shader->upload_addr + code_offset,
++                          shader->code_size);
++#endif
+    }
+    free(data);
+ 
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+index 5493dd4..838a6b0 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+@@ -118,6 +118,10 @@ struct nvkmd_xnu_dev {
+    /* Compute program region (SET_PROGRAM_REGION_A/B) seen in pushes; Pascal
+     * QMD program offsets are relative to it. */
+    uint64_t prog_region;
++   /* Shader program sizes noted by nvk_shader.c (va -> size). */
++   simple_mtx_t code_mutex;
++   struct { uint64_t va; uint32_t size; } *code_sizes;
++   uint32_t code_count, code_cap;
+    uint64_t mem_seq;
+    /* Copied from the pdev at device creation. */
+    bool qmd_ext;
+@@ -144,6 +148,9 @@ struct nvkmd_xnu_dev {
+ 
+ NVKMD_DECL_SUBCLASS(dev, xnu);
+ 
++extern const struct nvkmd_dev_ops nvkmd_xnu_dev_ops;
++uint32_t nvkmd_xnu_code_size(struct nvkmd_xnu_dev *dev, uint64_t va);
++
+ VkResult nvkmd_xnu_create_dev(struct nvkmd_pdev *pdev,
+                               struct vk_object_base *log_obj,
+                               struct nvkmd_dev **dev_out);
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_code.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_code.h
+new file mode 100644
+index 0000000..af83a8c
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_code.h
+@@ -0,0 +1,17 @@
++/*
++ * Copyright 2026 Project HybridGPU
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef NVKMD_XNU_CODE_H
++#define NVKMD_XNU_CODE_H
++
++#include <stdint.h>
++
++struct nvkmd_dev;
++
++/* Record the real size of a shader program uploaded at `va`, so a dispatch
++ * sends only the program instead of the rest of the shader heap.  No-op for
++ * non-xnu devices. */
++void nvkmd_xnu_note_code(struct nvkmd_dev *dev, uint64_t va, uint32_t size);
++
++#endif
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+index e176986..7285273 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nvkmd_xnu.h"
++#include "nvkmd_xnu_code.h"
+ 
+ #include "util/os_time.h"
+ #include "util/u_debug.h"
+@@ -93,6 +94,7 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+ 
+    simple_mtx_init(&dev->bind_mutex, mtx_plain);
+    simple_mtx_init(&dev->trace_mutex, mtx_plain);
++   simple_mtx_init(&dev->code_mutex, mtx_plain);
+ 
+    const char *trace_path = debug_get_option("NVK_XNU_TRACE", NULL);
+    if (trace_path != NULL) {
+@@ -140,6 +142,8 @@ nvkmd_xnu_dev_destroy(struct nvkmd_dev *_dev)
+    util_vma_heap_finish(&dev->replay_heap);
+    free(dev->binds);
+    simple_mtx_destroy(&dev->trace_mutex);
++   simple_mtx_destroy(&dev->code_mutex);
++   free(dev->code_sizes);
+    simple_mtx_destroy(&dev->bind_mutex);
+    simple_mtx_destroy(&dev->heap_mutex);
+    simple_mtx_destroy(&dev->base.mems_mutex);
+@@ -175,6 +179,46 @@ nvkmd_xnu_dev_translate(struct nvkmd_xnu_dev *dev, uint64_t va, uint64_t size_B)
+    return host;
+ }
+ 
++void
++nvkmd_xnu_note_code(struct nvkmd_dev *_dev, uint64_t va, uint32_t size)
++{
++   if (_dev == NULL || _dev->ops != &nvkmd_xnu_dev_ops)
++      return;
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_dev);
++   simple_mtx_lock(&dev->code_mutex);
++   uint32_t i = 0;
++   while (i < dev->code_count && dev->code_sizes[i].va != va)
++      i++;
++   if (i == dev->code_count) {
++      if (dev->code_count == dev->code_cap) {
++         uint32_t cap = MAX2(64, dev->code_cap * 2);
++         void *p = realloc(dev->code_sizes, cap * sizeof(*dev->code_sizes));
++         if (p == NULL) {
++            simple_mtx_unlock(&dev->code_mutex);
++            return; /* dispatch falls back to the heap-remainder length */
++         }
++         dev->code_sizes = p;
++         dev->code_cap = cap;
++      }
++      dev->code_count++;
++   }
++   dev->code_sizes[i].va = va;
++   dev->code_sizes[i].size = size;
++   simple_mtx_unlock(&dev->code_mutex);
++}
++
++/* Noted program size at `va`, or 0 when unknown. */
++uint32_t
++nvkmd_xnu_code_size(struct nvkmd_xnu_dev *dev, uint64_t va)
++{
++   uint32_t size = 0;
++   simple_mtx_lock(&dev->code_mutex);
++   for (uint32_t i = 0; i < dev->code_count; i++)
++      if (dev->code_sizes[i].va == va) { size = dev->code_sizes[i].size; break; }
++   simple_mtx_unlock(&dev->code_mutex);
++   return size;
++}
++
+ const struct nvkmd_dev_ops nvkmd_xnu_dev_ops = {
+    .destroy = nvkmd_xnu_dev_destroy,
+    .get_gpu_timestamp = nvkmd_xnu_dev_get_gpu_timestamp,
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+index 2679b11..272d638 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+@@ -563,7 +563,12 @@ nvkmd_xnu_dispatch(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+    /* The real shader size is not in the QMD; take the rest of the shader-heap
+     * binding up to the kernel's code limit.  Trailing bytes are never
+     * executed (NAK ends every program with EXIT + BRA self). */
+-   const uint32_t code_len = (uint32_t)MIN2(cbend - code_va, (uint64_t)PP_CODE_MAX) & ~31u;
++   /* Prefer the program size nvk_shader.c noted at upload (sending ~60 KiB
++    * of unrelated heap per job costs the kernel two SHA-256 passes). */
++   const uint32_t noted = nvkmd_xnu_code_size(dev, code_va);
++   const uint64_t avail = MIN2(cbend - code_va, (uint64_t)PP_CODE_MAX);
++   const uint32_t code_len = (uint32_t)(noted && noted <= avail ?
++      MIN2(((uint64_t)noted + 31) & ~31ull, avail) : avail) & ~31u;
+    const uint8_t *code = cbhost + (code_va - cbva);
+    if (code_len < 32)
+       return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
+-- 
+2.39.5 (Apple Git-154)
+

@@ -1,0 +1,45 @@
+From 8fdfc50c97aed0111f3830a3671e68d1fe2848a9 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 2 Nov 2026 04:33:51 +0800
+Subject: [PATCH 06/24] nvkmd/xnu: sync PascalGPU ABI v3
+
+---
+ src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+index 1b811d1..4008d9a 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+@@ -29,7 +29,7 @@
+ #define PG_STATIC_ASSERT(c, m) _Static_assert(c, m)
+ #endif
+ 
+-#define PASCALGPU_ABI_VERSION 2u   /* v2: PG_SEL_PEEK */
++#define PASCALGPU_ABI_VERSION 3u   /* v2: PG_SEL_PEEK, v3: PG_SEL_ACPI_ROM */
+ #define PASCALGPU_SERVICE_CLASS "org_hybridgpu_PascalGPU"
+ 
+ enum pg_selector {
+@@ -47,6 +47,7 @@ enum pg_selector {
+    PG_SEL_SYNC_WAIT      = 11, /* CPU wait (all/any) */
+    PG_SEL_GPU_TIMESTAMP  = 12, /* PTIMER */
+    PG_SEL_PEEK           = 13, /* v2: read-only BAR0 dwords (allowlisted) */
++   PG_SEL_ACPI_ROM       = 14, /* v3: VBIOS bytes via ACPI _ROM (no GPU access) */
+    PG_SEL_COUNT
+ };
+ 
+@@ -186,4 +187,11 @@ PG_STATIC_ASSERT(sizeof(struct pg_sync_wait_in) == 16 + PG_MAX_SYNCS * 16,
+  * Requires an administrator client. */
+ #define PG_PEEK_MAX 256
+ 
++/* ---- ACPI_ROM (v3) --------------------------------------------------------
++ * scalar in[0] = byte offset, in[1] = length (1..PG_ACPI_ROM_MAX)
++ * struct out   = up to `length` bytes; output size = bytes returned by _ROM
++ * Evaluates the GPU's ACPI _ROM method (as nouveau shadowacpi.c does);
++ * kIOReturnUnsupported if the device has no _ROM.  Administrator only. */
++#define PG_ACPI_ROM_MAX 4096
++
+ #endif /* PASCALGPU_ABI_H */
+-- 
+2.39.5 (Apple Git-154)
+

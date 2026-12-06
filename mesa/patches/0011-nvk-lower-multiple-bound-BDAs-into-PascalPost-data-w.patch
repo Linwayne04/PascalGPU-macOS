@@ -1,0 +1,153 @@
+From cd45b605f47ab7e143b52dde9d7e027c1847f138 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Sat, 5 Dec 2026 03:31:10 +0800
+Subject: [PATCH 11/24] nvk: lower multiple bound BDAs into PascalPost data
+ window
+
+---
+ .../vulkan/nvkmd/xnu/nvkmd_xnu_submit.c       | 98 ++++++++++++++++---
+ 1 file changed, 82 insertions(+), 16 deletions(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+index 89d07c6..cc75f10 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+@@ -263,8 +263,33 @@ nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+    const uint32_t root_table_size = sizeof(struct nvk_root_descriptor_table);
+    if (root_push_offset + sizeof(uint64_t) > 0x1000 || root_table_size > 0x1000)
+       return vk_error(log_obj, VK_ERROR_INCOMPATIBLE_DRIVER);
+-   uint64_t user_addr = 0;
+-   memcpy(&user_addr, root + root_push_offset, sizeof(user_addr));
++   /* Collect the BDA values actually present in the client push constants.
++    * We only accept values that are fully backed by a live NVK VM binding;
++    * scalar push constants are ignored.  The bounded v4 transport has one
++    * contiguous data window, so each distinct BDA receives a page-aligned
++    * slice and is relocated in the copied root table. */
++   uint64_t bda[32] = {};
++   uint32_t bda_size[32] = {}, bda_off[32] = {}, bda_count = 0;
++   for (uint32_t off = root_push_offset;
++        off + sizeof(uint64_t) <= root_push_offset + NVK_MAX_PUSH_SIZE;
++        off += sizeof(uint64_t)) {
++      uint64_t va = 0;
++      memcpy(&va, root + off, sizeof(va));
++      if (!va || !bound_bytes(dev, va))
++         continue;
++      bool duplicate = false;
++      for (uint32_t i = 0; i < bda_count; i++)
++         duplicate |= bda[i] == va;
++      if (duplicate)
++         continue;
++      if (bda_count == ARRAY_SIZE(bda))
++         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
++      bda[bda_count] = va;
++      bda_size[bda_count] = bound_bytes(dev, va) & ~0xfffu;
++      if (!bda_size[bda_count])
++         bda_size[bda_count] = 0x1000;
++      bda_count++;
++   }
+    if (dev->trace) {
+       fprintf(dev->trace, "  >> root words:");
+       for (unsigned ri = 0; ri < 16; ri++) {
+@@ -273,14 +298,24 @@ nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+       }
+       fprintf(dev->trace, "\n");
+    }
+-   uint8_t *user_mem = nvkmd_xnu_dev_translate(dev, user_addr, 0x1000);
+-   if (!user_mem) {
+-      if (dev->trace) fprintf(dev->trace, "  !! auto-lower BDA not bound 0x%" PRIx64 "\n", user_addr);
++   if (!bda_count) {
++      if (dev->trace) fprintf(dev->trace, "  !! auto-lower no bound BDA in push constants\n");
+       return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
+                        "nvkmd/xnu: automatic lowering needs one bound BDA buffer");
+    }
+ 
+-   const uint32_t param_len = root_table_size, data_len = 0x1000;
++   uint32_t data_len = 0;
++   for (uint32_t i = 0; i < bda_count; i++) {
++      bda_off[i] = data_len;
++      if (bda_size[i] > 0x10000 || data_len > 0x4000000 - bda_size[i])
++         return vk_errorf(log_obj, VK_ERROR_VALIDATION_FAILED_EXT,
++                          "nvkmd/xnu: BDA data window exceeds PascalPost bounds");
++      data_len += bda_size[i];
++   }
++   const uint32_t param_len = root_table_size;
++   const uint32_t output_idx = bda_count - 1;
++   const uint32_t output_off = bda_off[output_idx];
++   const uint32_t output_len = bda_size[output_idx];
+    const uint32_t total = PP_HDR + code_len + param_len + data_len;
+    uint8_t *job = calloc(1, total);
+    if (!job)
+@@ -291,16 +326,35 @@ nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+    put32(job + 68, block[2]);
+    put32(job + 72, (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_REGISTER_COUNT));
+    put32(job + 76, code_len); put32(job + 80, data_len); put32(job + 84, data_len);
+-   put32(job + 88, 0); put32(job + 92, data_len); put32(job + 96, param_len);
++   put32(job + 88, output_off); put32(job + 92, output_len); put32(job + 96, param_len);
+    put32(job + 100, 1000); put32(job + 104, 0); put32(job + 108, 1);
+    memcpy(job + PP_HDR, code, code_len);
+    memcpy(job + PP_HDR + code_len, root, param_len);
+-   /* PascalPost v4 maps the initial data window at 0x01000000.  Rewrite the
+-    * one explicitly supported BDA to that fixed, kernel-owned window and
+-    * preserve the application's initial buffer contents. */
+-   put32(job + PP_HDR + code_len + root_push_offset, 0x01000000u);
+-   put32(job + PP_HDR + code_len + root_push_offset + 4, 0);
+-   memcpy(job + PP_HDR + code_len + param_len, user_mem, data_len);
++   /* PascalPost v4 maps the initial data window at 0x01000000.  Relocate
++    * every discovered BDA to its page-aligned slice and preserve each
++    * application's initial buffer contents. */
++   uint8_t *param = job + PP_HDR + code_len;
++   uint8_t *data = param + param_len;
++   for (uint32_t off = root_push_offset;
++        off + sizeof(uint64_t) <= root_push_offset + NVK_MAX_PUSH_SIZE;
++        off += sizeof(uint64_t)) {
++      uint64_t va = 0;
++      memcpy(&va, param + off, sizeof(va));
++      for (uint32_t i = 0; i < bda_count; i++) {
++         if (va != bda[i])
++            continue;
++         const uint64_t relocated = 0x01000000ull + bda_off[i];
++         memcpy(param + off, &relocated, sizeof(relocated));
++         break;
++      }
++   }
++   for (uint32_t i = 0; i < bda_count; i++) {
++      uint8_t *src = nvkmd_xnu_dev_translate(dev, bda[i], bda_size[i]);
++      if (!src)
++         return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                          "nvkmd/xnu: BDA binding disappeared during lowering");
++      memcpy(data + bda_off[i], src, bda_size[i]);
++   }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX sha; CC_SHA256_Init(&sha); CC_SHA256_Update(&sha, job, PP_HDR);
+    CC_SHA256_Update(&sha, job + PP_HDR, code_len + param_len);
+@@ -310,12 +364,24 @@ nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+    if (dev->trace) {
+       fprintf(dev->trace, "  >> auto-lower qmd=0x%" PRIx64 " root=0x%" PRIx64
+               " bda=0x%" PRIx64 " code=0x%" PRIx64 "/%u\n",
+-              qmd_va, root_va, user_addr, code_va, code_len);
++              qmd_va, root_va, bda[output_idx], code_va, code_len);
++      fprintf(dev->trace, "  >> auto-lower BDA count=%u output-index=%u data=%u\n",
++              bda_count, output_idx, data_len);
++      for (uint32_t i = 0; i < bda_count; i++)
++         fprintf(dev->trace, "     bda%u=0x%" PRIx64 " off=0x%x size=0x%x\n",
++                 i, bda[i], bda_off[i], bda_size[i]);
+       fflush(dev->trace);
+    }
+-   VkResult result = submit_job_bytes(dev, log_obj, job, total, &output, data_len);
++   VkResult result = submit_job_bytes(dev, log_obj, job, total, &output, output_len);
+    if (result == VK_SUCCESS && output) {
+-      memcpy(user_mem, output, data_len);
++      uint8_t *user_mem = nvkmd_xnu_dev_translate(dev, bda[output_idx], output_len);
++      if (!user_mem) {
++         free(output);
++         free(job);
++         return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
++                          "nvkmd/xnu: output BDA binding disappeared after submit");
++      }
++      memcpy(user_mem, output, output_len);
+       free(output);
+    }
+    free(job);
+-- 
+2.39.5 (Apple Git-154)
+

@@ -1,0 +1,369 @@
+From b53934fd05b5b75317982a3cf495a9f50524bce9 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 2 Nov 2026 02:14:23 +0800
+Subject: [PATCH 04/24] nvkmd/xnu mock: copy-engine DMA emulation (pitch copy +
+ const fill, IMMD-aware method walker), compute launch tracing (QMD v2.1
+ decode, program region, code dump)
+
+---
+ src/nouveau/vulkan/meson.build               |   1 +
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h     |  15 +++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ce.c  | 117 +++++++++++++++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c | 127 ++++++++++++++++++-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c |   4 +
+ 5 files changed, 263 insertions(+), 1 deletion(-)
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ce.c
+
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+index 199c18a..26820cb 100644
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -75,6 +75,7 @@ nvk_files = files(
+ if host_machine.system() == 'darwin'
+   nvk_files += files(
+     'nvkmd/xnu/nvkmd_xnu.h',
++    'nvkmd/xnu/nvkmd_xnu_ce.c',
+     'nvkmd/xnu/nvkmd_xnu_ctx.c',
+     'nvkmd/xnu/nvkmd_xnu_dev.c',
+     'nvkmd/xnu/nvkmd_xnu_mem.c',
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+index 7bfbdbf..ec6b1a3 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+@@ -90,7 +90,11 @@ struct nvkmd_xnu_dev {
+    /* Trace output (NVK_XNU_TRACE=<path>, default stderr summary only). */
+    simple_mtx_t trace_mutex;
+    FILE *trace;
++   char *trace_path;
+    uint64_t exec_seq;
++   /* Compute program region (SET_PROGRAM_REGION_A/B) seen in pushes; Pascal
++    * QMD program offsets are relative to it. */
++   uint64_t prog_region;
+    uint64_t mem_seq;
+ };
+ 
+@@ -155,12 +159,23 @@ void nvkmd_xnu_va_unbind_locked(struct nvkmd_xnu_dev *dev,
+ 
+ /* ---- ctx ------------------------------------------------------------------ */
+ 
++/* Copy-engine (NVC1B5) method state for the mock's DMA emulation. */
++struct nvkmd_xnu_ce_state {
++   uint64_t offset_in, offset_out;
++   uint32_t pitch_in, pitch_out, line_length, line_count;
++   uint32_t remap_const_a, remap_const_b, remap_components;
++};
++
+ struct nvkmd_xnu_ctx {
+    struct nvkmd_ctx base;
+    enum nvkmd_engines engines;
+    uint32_t id;
++   struct nvkmd_xnu_ce_state ce;
+ };
+ 
++void nvkmd_xnu_ce_method(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ce_state *ce,
++                         uint32_t mthd, uint32_t data);
++
+ NVKMD_DECL_SUBCLASS(ctx, xnu);
+ 
+ VkResult nvkmd_xnu_create_ctx(struct nvkmd_dev *dev,
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ce.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ce.c
+new file mode 100644
+index 0000000..ebd0ee4
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ce.c
+@@ -0,0 +1,117 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * SPDX-License-Identifier: MIT
++ *
++ * nvkmd/xnu mock: minimal copy-engine (NVC1B5, PASCAL_DMA_COPY_B) emulation
++ * so mock memory reflects what the GPU would have written.  NVK uses the
++ * copy engine to upload shaders into the (VRAM) shader heap and to clear
++ * memory, so without this the mock's memory state diverges from reality.
++ *
++ * Supported: LAUNCH_DMA with SRC/DST type VIRTUAL and PITCH layout,
++ *   - plain copy (REMAP disabled): LINE_LENGTH_IN bytes x LINE_COUNT lines
++ *   - constant fill (REMAP enabled, all used DST components CONST_A/CONST_B)
++ * Anything else is reported in the trace as NOT EMULATED — never guessed.
++ *
++ * Field positions: clc1b5.h (NVIDIA, MIT) — e.g. LAUNCH_DMA_REMAP_ENABLE 10:10.
++ */
++#include "nvkmd_xnu.h"
++
++#include "clc1b5.h"
++
++#include <inttypes.h>
++#include <string.h>
++
++#define FLD(v, f) (((v) >> (0 ? f)) & ((2u << ((1 ? f) - (0 ? f))) - 1))
++
++static void
++ce_note(struct nvkmd_xnu_dev *dev, const char *what, uint64_t a, uint64_t b, uint64_t n)
++{
++   if (dev->trace)
++      fprintf(dev->trace, "  >> CE %s 0x%" PRIx64 " -> 0x%" PRIx64 " (%" PRIu64 " B)\n",
++              what, a, b, n);
++}
++
++static void
++ce_unsupported(struct nvkmd_xnu_dev *dev, const char *why, uint32_t launch)
++{
++   if (dev->trace)
++      fprintf(dev->trace, "  !! CE LAUNCH_DMA 0x%08x NOT EMULATED: %s\n", launch, why);
++}
++
++static void
++ce_launch(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ce_state *ce, uint32_t launch)
++{
++   const uint64_t src = ce->offset_in, dst = ce->offset_out;
++   const uint32_t lines = FLD(launch, NVC1B5_LAUNCH_DMA_MULTI_LINE_ENABLE) ? ce->line_count : 1;
++
++   if (FLD(launch, NVC1B5_LAUNCH_DMA_SRC_TYPE) != NVC1B5_LAUNCH_DMA_SRC_TYPE_VIRTUAL ||
++       FLD(launch, NVC1B5_LAUNCH_DMA_DST_TYPE) != NVC1B5_LAUNCH_DMA_DST_TYPE_VIRTUAL)
++      return ce_unsupported(dev, "physical addressing", launch);
++   if (FLD(launch, NVC1B5_LAUNCH_DMA_DST_MEMORY_LAYOUT) != NVC1B5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH)
++      return ce_unsupported(dev, "block-linear destination", launch);
++   if (FLD(launch, NVC1B5_LAUNCH_DMA_SEMAPHORE_TYPE) != NVC1B5_LAUNCH_DMA_SEMAPHORE_TYPE_NONE)
++      ce_unsupported(dev, "semaphore release ignored (copy still performed)", launch);
++
++   if (!FLD(launch, NVC1B5_LAUNCH_DMA_REMAP_ENABLE)) {
++      if (FLD(launch, NVC1B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT) != NVC1B5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_PITCH)
++         return ce_unsupported(dev, "block-linear source", launch);
++      for (uint32_t l = 0; l < lines; l++) {
++         const uint64_t s = src + (uint64_t)l * ce->pitch_in;
++         const uint64_t d = dst + (uint64_t)l * ce->pitch_out;
++         const void *sp = nvkmd_xnu_dev_translate(dev, s, ce->line_length);
++         void *dp = nvkmd_xnu_dev_translate(dev, d, ce->line_length);
++         if (!sp || !dp)
++            return ce_unsupported(dev, "source or destination not bound", launch);
++         memmove(dp, sp, ce->line_length);
++      }
++      ce_note(dev, "copy", src, dst, (uint64_t)ce->line_length * lines);
++      return;
++   }
++
++   /* Remap: LINE_LENGTH_IN counts elements; element = comp_size * num_dst. */
++   const uint32_t comp_size = FLD(ce->remap_components, NVC1B5_SET_REMAP_COMPONENTS_COMPONENT_SIZE) + 1;
++   const uint32_t ndst = FLD(ce->remap_components, NVC1B5_SET_REMAP_COMPONENTS_NUM_DST_COMPONENTS) + 1;
++   uint32_t comp_val[4];
++   for (uint32_t c = 0; c < ndst; c++) {
++      /* DST_X 2:0, DST_Y 6:4, DST_Z 10:8, DST_W 14:12 (clc1b5.h) */
++      const uint32_t sel = (ce->remap_components >> (4 * c)) & 0x7;
++      if (sel == NVC1B5_SET_REMAP_COMPONENTS_DST_X_CONST_A)
++         comp_val[c] = ce->remap_const_a;
++      else if (sel == NVC1B5_SET_REMAP_COMPONENTS_DST_X_CONST_B)
++         comp_val[c] = ce->remap_const_b;
++      else
++         return ce_unsupported(dev, "remap from source components", launch);
++   }
++   const uint32_t elem_B = comp_size * ndst;
++   for (uint32_t l = 0; l < lines; l++) {
++      const uint64_t d = dst + (uint64_t)l * ce->pitch_out;
++      uint8_t *dp = nvkmd_xnu_dev_translate(dev, d, (uint64_t)ce->line_length * elem_B);
++      if (!dp)
++         return ce_unsupported(dev, "fill destination not bound", launch);
++      for (uint32_t e = 0; e < ce->line_length; e++)
++         for (uint32_t c = 0; c < ndst; c++)
++            memcpy(dp + e * elem_B + c * comp_size, &comp_val[c], comp_size);
++   }
++   ce_note(dev, "fill", ce->remap_const_a, dst, (uint64_t)ce->line_length * elem_B * lines);
++}
++
++void
++nvkmd_xnu_ce_method(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ce_state *ce,
++                    uint32_t mthd, uint32_t data)
++{
++   switch (mthd) {
++   case NVC1B5_OFFSET_IN_UPPER:  ce->offset_in  = (ce->offset_in  & 0xffffffffull) | ((uint64_t)(data & 0x1ffff) << 32); break;
++   case NVC1B5_OFFSET_IN_LOWER:  ce->offset_in  = (ce->offset_in  & ~0xffffffffull) | data; break;
++   case NVC1B5_OFFSET_OUT_UPPER: ce->offset_out = (ce->offset_out & 0xffffffffull) | ((uint64_t)(data & 0x1ffff) << 32); break;
++   case NVC1B5_OFFSET_OUT_LOWER: ce->offset_out = (ce->offset_out & ~0xffffffffull) | data; break;
++   case NVC1B5_PITCH_IN:         ce->pitch_in = data; break;
++   case NVC1B5_PITCH_OUT:        ce->pitch_out = data; break;
++   case NVC1B5_LINE_LENGTH_IN:   ce->line_length = data; break;
++   case NVC1B5_LINE_COUNT:       ce->line_count = data; break;
++   case NVC1B5_SET_REMAP_CONST_A: ce->remap_const_a = data; break;
++   case NVC1B5_SET_REMAP_CONST_B: ce->remap_const_b = data; break;
++   case NVC1B5_SET_REMAP_COMPONENTS: ce->remap_components = data; break;
++   case NVC1B5_LAUNCH_DMA:       ce_launch(dev, ce, data); break;
++   default: break;
++   }
++}
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+index abfdb0c..8d8a6c3 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+@@ -16,6 +16,127 @@
+ 
+ #include <inttypes.h>
+ 
++/* QMD v2.1 field positions (Pascal; NAK uses clc0c0 QMDV02_01 for Pascal).
++ * Same MW() convention as nvk_sampler.c. */
++#define MW(x) x
++#include "clc0c0qmd.h"
++#define QMD_HI(f) (1 ? f)
++#define QMD_LO(f) (0 ? f)
++#define QMD_GET(q, f) qmd_bits((q), QMD_LO(f), QMD_HI(f))
++
++#define PCAS_SUBC          1       /* SUBC_NVC0C0 (nv_push.h) */
++#define CE_SUBC            4       /* SUBC_NVC1B5 (nv_push.h) */
++#define PCAS_A_MTHD        0x02b4  /* NVC0C0_SEND_PCAS_A */
++#define PROG_REGION_A_MTHD 0x1608  /* NVC0C0_SET_PROGRAM_REGION_A (address upper) */
++#define PROG_REGION_B_MTHD 0x160c  /* NVC0C0_SET_PROGRAM_REGION_B (address lower) */
++#define CODE_DUMP_B        1024
++
++static uint64_t
++qmd_bits(const uint32_t *q, unsigned lo, unsigned hi)
++{
++   uint64_t v = 0;
++   for (unsigned b = hi + 1; b-- > lo;)
++      v = (v << 1) | ((q[b / 32] >> (b % 32)) & 1);
++   return v;
++}
++
++static void handle_compute_method(struct nvkmd_xnu_dev *dev, uint32_t m, uint32_t data);
++
++/* Walk every method in a push buffer (header layout as in vk_push_print(),
++ * nv_push.c) and act on the ones the mock models:
++ *   subchannel 4 (copy engine) -> DMA emulation (always; affects memory)
++ *   subchannel 1 (compute)     -> program region + compute launch tracing */
++static void
++walk_push(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ctx *ctx,
++          const uint32_t *dw, uint32_t ndw)
++{
++   for (uint32_t i = 0; i < ndw;) {
++      const uint32_t hdr = dw[i];
++      const uint32_t type = hdr >> 29;
++      const uint32_t subc = (hdr >> 13) & 0x7;
++      const uint32_t mthd = (hdr & 0xfff) << 2;
++      uint32_t count;
++      if (type == 0 || type == 2) {          /* tertiary ops */
++         count = (hdr >> 18) & 0x3ff;
++         i += 1 + (((hdr >> 16) & 0x3) == 0 ? count : 0);
++         continue;
++      }
++      count = (hdr >> 16) & 0x1fff;
++      if (type == 4) {                        /* immediate: data in count field */
++         if (subc == CE_SUBC)
++            nvkmd_xnu_ce_method(dev, &ctx->ce, mthd, count);
++         else if (subc == PCAS_SUBC)
++            handle_compute_method(dev, mthd, count);
++         i += 1;
++         continue;
++      }
++      for (uint32_t k = 0; k < count && i + 1 + k < ndw; k++) {
++         uint32_t m = mthd;
++         if (type == 1) m += 4 * k;           /* INC */
++         else if (type == 5 && k > 0) m += 4; /* ONE_INC */
++         if (subc == CE_SUBC)
++            nvkmd_xnu_ce_method(dev, &ctx->ce, m, dw[i + 1 + k]);
++         else if (subc == PCAS_SUBC)
++            handle_compute_method(dev, m, dw[i + 1 + k]);
++      }
++      i += 1 + count;
++   }
++}
++
++static void
++handle_compute_method(struct nvkmd_xnu_dev *dev, uint32_t m, uint32_t data)
++{
++   if (m == PROG_REGION_A_MTHD) {
++      dev->prog_region = (dev->prog_region & 0xffffffffull) | ((uint64_t)data << 32);
++      return;
++   }
++   if (m == PROG_REGION_B_MTHD) {
++      dev->prog_region = (dev->prog_region & ~0xffffffffull) | data;
++      return;
++   }
++   if (m != PCAS_A_MTHD || dev->trace == NULL)
++      return;
++   const uint64_t qmd_va = (uint64_t)data << 8;
++   const uint32_t *q = nvkmd_xnu_dev_translate(dev, qmd_va, 256);
++   fprintf(dev->trace, "  >> compute launch: QMD @ 0x%" PRIx64, qmd_va);
++   if (q == NULL) {
++      fprintf(dev->trace, " (not bound!)\n");
++      return;
++   }
++   fprintf(dev->trace,
++           " v%" PRIu64 ".%" PRIu64 " grid=(%" PRIu64 ",%" PRIu64 ",%" PRIu64 ")"
++           " block.x=%" PRIu64 " program_offset=0x%" PRIx64
++           " smem=%" PRIu64 " regs=%" PRIu64 "\n",
++           QMD_GET(q, NVC0C0_QMDV02_01_QMD_MAJOR_VERSION),
++           QMD_GET(q, NVC0C0_QMDV02_01_QMD_VERSION),
++           QMD_GET(q, NVC0C0_QMDV02_01_CTA_RASTER_WIDTH),
++           QMD_GET(q, NVC0C0_QMDV02_01_CTA_RASTER_HEIGHT),
++           QMD_GET(q, NVC0C0_QMDV02_01_CTA_RASTER_DEPTH),
++           QMD_GET(q, NVC0C0_QMDV02_01_CTA_THREAD_DIMENSION0),
++           QMD_GET(q, NVC0C0_QMDV02_01_PROGRAM_OFFSET),
++           QMD_GET(q, NVC0C0_QMDV02_01_SHARED_MEMORY_SIZE),
++           QMD_GET(q, NVC0C0_QMDV02_01_REGISTER_COUNT));
++
++   /* Dump the code the GPU would fetch: program region + offset. */
++   const uint64_t code_va = dev->prog_region +
++      QMD_GET(q, NVC0C0_QMDV02_01_PROGRAM_OFFSET);
++   const void *code = nvkmd_xnu_dev_translate(dev, code_va, CODE_DUMP_B);
++   if (dev->prog_region == 0 || code == NULL) {
++      fprintf(dev->trace, "  >> code @ 0x%" PRIx64 " not available\n", code_va);
++   } else if (dev->trace_path) {
++      char path[1024];
++      snprintf(path, sizeof(path), "%s.code-%" PRIu64 ".bin",
++               dev->trace_path, dev->exec_seq);
++      FILE *cf = fopen(path, "wb");
++      if (cf) {
++         fwrite(code, 1, CODE_DUMP_B, cf);
++         fclose(cf);
++      }
++      fprintf(dev->trace, "  >> code @ 0x%" PRIx64 " (region 0x%" PRIx64
++              ") -> %s (%u B)\n", code_va, dev->prog_region, path, CODE_DUMP_B);
++   }
++}
++
+ static uint32_t ctx_id_seq;
+ 
+ VkResult
+@@ -96,8 +217,12 @@ nvkmd_xnu_ctx_exec(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
+             push.end = push.start + e->size_B / 4;
+             vk_push_print(dev->trace, &push, &dev->base.pdev->dev_info);
+          }
+-         fflush(dev->trace);
+       }
++      /* "Execute": copy-engine DMA emulation + launch tracing. */
++      if (dw != NULL)
++         walk_push(dev, ctx, dw, e->size_B / 4);
++      if (dev->trace)
++         fflush(dev->trace);
+       simple_mtx_unlock(&dev->trace_mutex);
+ 
+       if (dw == NULL)
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+index a32d376..7102d43 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+@@ -11,6 +11,8 @@
+ #include "vk_log.h"
+ 
+ #include <inttypes.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ VkResult
+ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+@@ -56,6 +58,7 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+          return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
+                           "NVK_XNU_TRACE: cannot open %s", trace_path);
+       }
++      dev->trace_path = strdup(trace_path);
+       fprintf(dev->trace, "# nvkmd/xnu mock trace — %s (chipset 0x%x, sm%u)\n",
+               pdev->base.dev_info.device_name, pdev->base.dev_info.chipset,
+               pdev->base.dev_info.sm);
+@@ -74,6 +77,7 @@ nvkmd_xnu_dev_destroy(struct nvkmd_dev *_dev)
+       fprintf(dev->trace, "# end: %" PRIu64 " execs, %u live bindings\n",
+               dev->exec_seq, dev->bind_count);
+       fclose(dev->trace);
++      free(dev->trace_path);
+    }
+    util_vma_heap_finish(&dev->heap);
+    util_vma_heap_finish(&dev->replay_heap);
+-- 
+2.39.5 (Apple Git-154)
+

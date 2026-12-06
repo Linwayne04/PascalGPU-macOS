@@ -1,0 +1,390 @@
+From c9d98fc019ae5cb22a14f0d089886c9d5ac3e987 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 2 Nov 2026 00:09:10 +0800
+Subject: [PATCH 02/24] nvkmd/xnu: kernel path via PascalGPU IOUserClient
+ (GET_INFO, ABI v1); refuse device until kext reports a compute engine; link
+ IOKit on Darwin
+
+---
+ src/nouveau/vulkan/meson.build                |   3 +
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h      |  10 +-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c  |   6 +
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c |  92 ++++++++-
+ src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h  | 180 ++++++++++++++++++
+ 5 files changed, 284 insertions(+), 7 deletions(-)
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+index 2e20a21..552db76 100644
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -146,6 +146,9 @@ nvk_flags = []
+ 
+ if host_machine.system() != 'darwin'
+   nvk_deps += idep_nouveau_ws
++else
++  # nvkmd/xnu talks to PascalGPU.kext through IOKit user clients.
++  nvk_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
+ endif
+ 
+ if with_platform_android
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+index b36b4eb..7bfbdbf 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+@@ -49,11 +49,19 @@ extern const struct vk_sync_type nvkmd_xnu_timeline_sync_type;
+ struct nvkmd_xnu_pdev {
+    struct nvkmd_pdev base;
+    const struct vk_sync_type *sync_types[3];
++
++   /* false = host-memory mock (NVK_XNU_MOCK=1); true = PascalGPU.kext.
++    * In the kext mode, `conn` is the io_connect_t (kept as uint32_t so this
++    * header does not need IOKit). */
++   bool kernel;
++   uint32_t conn;
+ };
+ 
+ NVKMD_DECL_SUBCLASS(pdev, xnu);
+ 
+-/* Returns VK_ERROR_INCOMPATIBLE_DRIVER unless NVK_XNU_MOCK=1. */
++/* NVK_XNU_MOCK=1: host-memory mock.  Otherwise: PascalGPU.kext if it is
++ * loaded and reports a usable compute engine; else
++ * VK_ERROR_INCOMPATIBLE_DRIVER (zero GPUs). */
+ VkResult nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
+                                    enum nvk_debug debug_flags,
+                                    struct nvkmd_pdev **pdev_out);
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+index 0f91708..a32d376 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+@@ -19,6 +19,12 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+ {
+    struct nvkmd_xnu_pdev *pdev = nvkmd_xnu_pdev(_pdev);
+ 
++   /* Kernel-backed memory/VM/exec ops are K-milestone work; refuse rather
++    * than silently fall back to host memory. */
++   if (pdev->kernel)
++      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                       "nvkmd/xnu: PascalGPU.kext device ops not implemented yet");
++
+    struct nvkmd_xnu_dev *dev = CALLOC_STRUCT(nvkmd_xnu_dev);
+    if (dev == NULL)
+       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+index db9d5dd..94d6865 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+@@ -11,7 +11,11 @@
+ #include "vk_log.h"
+ 
+ #include "nv_device_info.h"
++#include "pascalgpu_abi.h"
++#include "util/log.h"
+ 
++#include <IOKit/IOKitLib.h>
++#include <stdio.h>
+ #include <string.h>
+ 
+ /* GP107M as measured on the target machine (EX-D-001, Linux 6.8 + Mesa
+@@ -40,22 +44,95 @@ static const struct nv_device_info gp107m_mock_info = {
+    .bar_size_B = 256ull << 20,
+ };
+ 
++/* Ask PascalGPU.kext for the device.  Returns VK_ERROR_INCOMPATIBLE_DRIVER
++ * (=> zero GPUs) when the kext is absent or not yet able to run work. */
++static VkResult
++query_kernel_device(struct nv_device_info *info, uint32_t *conn_out)
++{
++   io_service_t svc = IOServiceGetMatchingService(
++      kIOMainPortDefault, IOServiceMatching(PASCALGPU_SERVICE_CLASS));
++   if (svc == IO_OBJECT_NULL)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;            /* kext not loaded */
++
++   io_connect_t conn = IO_OBJECT_NULL;
++   kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
++   IOObjectRelease(svc);
++   if (kr != KERN_SUCCESS) {
++      mesa_logw("nvkmd/xnu: IOServiceOpen(PascalGPU) failed: 0x%x", kr);
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   }
++
++   struct pg_info pg;
++   size_t sz = sizeof(pg);
++   kr = IOConnectCallStructMethod(conn, PG_SEL_GET_INFO, NULL, 0, &pg, &sz);
++   if (kr != KERN_SUCCESS || sz != sizeof(pg) ||
++       pg.abi_version != PASCALGPU_ABI_VERSION) {
++      mesa_logw("nvkmd/xnu: GET_INFO failed (kr 0x%x, size %zu, abi %u, want %u)",
++                kr, sz, kr == KERN_SUCCESS ? pg.abi_version : 0,
++                PASCALGPU_ABI_VERSION);
++      IOServiceClose(conn);
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   }
++   /* The kext reports engine classes only once it has brought them up. */
++   if (pg.cls_compute == 0 || pg.sm == 0) {
++      mesa_logw("nvkmd/xnu: PascalGPU present (boot0 0x%08x) but no compute "
++                "engine yet; exposing no Vulkan device", pg.boot0);
++      IOServiceClose(conn);
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   }
++
++   *info = (struct nv_device_info) {
++      .type = NV_DEVICE_TYPE_DIS,
++      .device_id = pg.device_id,
++      .chipset = pg.chipset,
++      .pci = { .revision_id = pg.revision_id },
++      .sm = pg.sm,
++      .gpc_count = pg.gpc_count,
++      .tpc_count = pg.tpc_count,
++      .mp_per_tpc = pg.mp_per_tpc,
++      .max_warps_per_mp = (uint8_t)pg.max_warps_per_mp,
++      .cls_copy = pg.cls_copy,
++      .cls_eng2d = pg.cls_eng2d,
++      .cls_eng3d = pg.cls_eng3d,
++      .cls_m2mf = pg.cls_m2mf,
++      .cls_compute = pg.cls_compute,
++      .vram_size_B = pg.vram_size_B,
++      .bar_size_B = pg.bar1_size_B,
++   };
++   snprintf(info->device_name, sizeof(info->device_name),
++            "NVIDIA %04x (PascalGPU)", pg.device_id);
++   snprintf(info->chipset_name, sizeof(info->chipset_name), "NV%03X", pg.chipset);
++   *conn_out = conn;
++   return VK_SUCCESS;
++}
++
+ VkResult
+ nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
+                           enum nvk_debug debug_flags,
+                           struct nvkmd_pdev **pdev_out)
+ {
+-   /* Only the mock exists in Stage A; without opt-in we report no device. */
+-   if (!debug_get_bool_option("NVK_XNU_MOCK", false))
+-      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   const bool mock = debug_get_bool_option("NVK_XNU_MOCK", false);
++
++   struct nv_device_info info = gp107m_mock_info;
++   uint32_t conn = 0;
++   if (!mock) {
++      VkResult r = query_kernel_device(&info, &conn);
++      if (r != VK_SUCCESS)
++         return r;
++   }
+ 
+    struct nvkmd_xnu_pdev *pdev = CALLOC_STRUCT(nvkmd_xnu_pdev);
+-   if (pdev == NULL)
++   if (pdev == NULL) {
++      if (conn)
++         IOServiceClose(conn);
+       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
+ 
++   pdev->kernel = !mock;
++   pdev->conn = conn;
+    pdev->base.ops = &nvkmd_xnu_pdev_ops;
+    pdev->base.debug_flags = debug_flags;
+-   pdev->base.dev_info = gp107m_mock_info;
++   pdev->base.dev_info = info;
+    pdev->base.kmd_info = (struct nvkmd_info) {
+       .has_dma_buf = false,
+       .has_get_vram_used = false,
+@@ -83,7 +160,10 @@ nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
+ static void
+ nvkmd_xnu_pdev_destroy(struct nvkmd_pdev *_pdev)
+ {
+-   FREE(nvkmd_xnu_pdev(_pdev));
++   struct nvkmd_xnu_pdev *pdev = nvkmd_xnu_pdev(_pdev);
++   if (pdev->conn)
++      IOServiceClose(pdev->conn);
++   FREE(pdev);
+ }
+ 
+ static uint64_t
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+new file mode 100644
+index 0000000..189c7b4
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+@@ -0,0 +1,180 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * SPDX-License-Identifier: MIT
++ *
++ * PascalGPU kernel <-> user ABI (IOUserClient external methods).
++ * Shared verbatim by PascalGPU.kext (C++, -mkernel) and Mesa nvkmd/xnu (C).
++ *
++ * Model (mirrors what nvkmd/nouveau uses from the nouveau DRM uAPI):
++ *   one IOUserClient connection == one GPU virtual address space
++ *     (DRM fd + DRM_NOUVEAU_VM_INIT)
++ *   memory objects are kernel handles, mapped with IOConnectMapMemory64
++ *     using the handle as memoryType (DRM_NOUVEAU_GEM_NEW + mmap)
++ *   VM binds are explicit (DRM_NOUVEAU_VM_BIND MAP/UNMAP/SPARSE)
++ *   channels execute push buffers by GPU VA (DRM_NOUVEAU_EXEC)
++ *   sync objects are 64-bit timelines (DRM syncobj / timeline syncobj)
++ *
++ * Rules: fixed-width types only, explicit padding, every struct size is
++ * static_asserted, all pointers are passed as uint64_t.  Bump
++ * PASCALGPU_ABI_VERSION on any incompatible change.
++ */
++#ifndef PASCALGPU_ABI_H
++#define PASCALGPU_ABI_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++#define PG_STATIC_ASSERT(c, m) static_assert(c, m)
++#else
++#define PG_STATIC_ASSERT(c, m) _Static_assert(c, m)
++#endif
++
++#define PASCALGPU_ABI_VERSION 1u
++#define PASCALGPU_SERVICE_CLASS "org_hybridgpu_PascalGPU"
++
++enum pg_selector {
++   PG_SEL_GET_INFO       = 0,  /* GETPARAM */
++   PG_SEL_MEM_ALLOC      = 1,  /* GEM_NEW */
++   PG_SEL_MEM_FREE       = 2,  /* GEM close */
++   PG_SEL_VM_BIND        = 3,  /* VM_BIND (batched, synchronous in v1) */
++   PG_SEL_CHAN_CREATE    = 4,  /* CHANNEL_ALLOC */
++   PG_SEL_CHAN_DESTROY   = 5,  /* CHANNEL_FREE */
++   PG_SEL_EXEC           = 6,  /* EXEC */
++   PG_SEL_SYNC_CREATE    = 7,  /* syncobj create */
++   PG_SEL_SYNC_DESTROY   = 8,
++   PG_SEL_SYNC_SIGNAL    = 9,  /* CPU signal */
++   PG_SEL_SYNC_QUERY     = 10, /* current value */
++   PG_SEL_SYNC_WAIT      = 11, /* CPU wait (all/any) */
++   PG_SEL_GPU_TIMESTAMP  = 12, /* PTIMER */
++   PG_SEL_COUNT
++};
++
++/* ---- GET_INFO (scalar out: none; struct out) ------------------------------ */
++struct pg_info {
++   uint32_t abi_version;     /* PASCALGPU_ABI_VERSION */
++   uint16_t vendor_id;       /* 0x10de */
++   uint16_t device_id;       /* 0x1c8d */
++   uint32_t boot0;           /* PMC_BOOT_0, e.g. 0x137000a1 */
++   uint16_t chipset;         /* 0x137 */
++   uint8_t  revision_id;
++   uint8_t  sm;              /* 61 */
++   uint8_t  gpc_count;
++   uint8_t  mp_per_tpc;
++   uint16_t tpc_count;
++   uint16_t max_warps_per_mp;
++   uint16_t cls_copy;        /* engine classes the kernel instantiated */
++   uint16_t cls_eng2d;
++   uint16_t cls_eng3d;
++   uint16_t cls_m2mf;
++   uint16_t cls_compute;
++   uint16_t _pad0[4];        /* explicit: align vram_size_B to 8 */
++   uint64_t vram_size_B;
++   uint64_t bar1_size_B;
++   uint64_t va_start;        /* usable GPU VA range for this connection */
++   uint64_t va_end;
++   uint32_t bind_align_B;
++   uint32_t _pad1;
++};
++PG_STATIC_ASSERT(sizeof(struct pg_info) == 80, "pg_info layout");
++
++/* ---- MEM_ALLOC / MEM_FREE ------------------------------------------------- */
++enum pg_mem_flags {
++   PG_MEM_VRAM    = 1u << 0,
++   PG_MEM_GART    = 1u << 1,  /* system memory, GPU-coherent */
++   PG_MEM_CAN_MAP = 1u << 2,
++};
++struct pg_mem_alloc_in {
++   uint64_t size_B;
++   uint64_t align_B;
++   uint32_t flags;           /* pg_mem_flags; exactly one of VRAM/GART */
++   uint8_t  pte_kind;
++   uint8_t  _pad0;
++   uint16_t tile_mode;
++};
++PG_STATIC_ASSERT(sizeof(struct pg_mem_alloc_in) == 24, "pg_mem_alloc_in layout");
++struct pg_mem_alloc_out {
++   uint32_t handle;          /* also the IOConnectMapMemory64 memoryType */
++   uint32_t _pad0;
++   uint64_t size_B;          /* rounded */
++};
++PG_STATIC_ASSERT(sizeof(struct pg_mem_alloc_out) == 16, "pg_mem_alloc_out layout");
++/* MEM_FREE: scalar in[0] = handle */
++
++/* ---- VM_BIND (struct in: header + ops[]) ---------------------------------- */
++enum pg_bind_op { PG_BIND_MAP = 0, PG_BIND_UNMAP = 1 };
++enum pg_bind_flags { PG_BIND_SPARSE = 1u << 0 };
++struct pg_bind_op_desc {
++   uint32_t op;              /* pg_bind_op */
++   uint32_t flags;           /* pg_bind_flags */
++   uint32_t handle;          /* 0 for UNMAP / sparse */
++   uint8_t  pte_kind;
++   uint8_t  _pad0[3];
++   uint64_t va;
++   uint64_t range_B;
++   uint64_t mem_offset_B;
++};
++PG_STATIC_ASSERT(sizeof(struct pg_bind_op_desc) == 40, "pg_bind_op_desc layout");
++#define PG_MAX_BIND_OPS 256
++struct pg_vm_bind_in {
++   uint32_t op_count;
++   uint32_t _pad0;
++   struct pg_bind_op_desc ops[PG_MAX_BIND_OPS];
++};
++
++/* ---- CHAN_CREATE / CHAN_DESTROY ------------------------------------------- */
++enum pg_engines {             /* bit-compatible with enum nvkmd_engines */
++   PG_ENGINE_COPY    = 1u << 0,
++   PG_ENGINE_2D      = 1u << 1,
++   PG_ENGINE_3D      = 1u << 2,
++   PG_ENGINE_M2MF    = 1u << 3,
++   PG_ENGINE_COMPUTE = 1u << 4,
++};
++/* CHAN_CREATE: scalar in[0] = engines; scalar out[0] = channel id */
++/* CHAN_DESTROY: scalar in[0] = channel id */
++
++/* ---- EXEC (struct in) ----------------------------------------------------- */
++struct pg_sync_ref {
++   uint32_t sync_id;
++   uint32_t _pad0;
++   uint64_t value;           /* timeline point; binary syncs use 1 */
++};
++PG_STATIC_ASSERT(sizeof(struct pg_sync_ref) == 16, "pg_sync_ref layout");
++enum pg_push_flags { PG_PUSH_NO_PREFETCH = 1u << 0 };
++struct pg_push {
++   uint64_t va;
++   uint32_t size_B;
++   uint32_t flags;           /* pg_push_flags */
++};
++PG_STATIC_ASSERT(sizeof(struct pg_push) == 16, "pg_push layout");
++#define PG_MAX_SYNCS 64
++#define PG_MAX_PUSH  128
++struct pg_exec_in {
++   uint32_t channel;
++   uint32_t wait_count;
++   uint32_t signal_count;
++   uint32_t push_count;
++   struct pg_sync_ref waits[PG_MAX_SYNCS];
++   struct pg_sync_ref signals[PG_MAX_SYNCS];
++   struct pg_push pushes[PG_MAX_PUSH];
++};
++PG_STATIC_ASSERT(sizeof(struct pg_exec_in) ==
++                 16 + 2 * PG_MAX_SYNCS * 16 + PG_MAX_PUSH * 16, "pg_exec_in layout");
++
++/* ---- SYNC ----------------------------------------------------------------- */
++/* SYNC_CREATE:  scalar in[0] = initial value; scalar out[0] = sync id
++ * SYNC_DESTROY: scalar in[0] = sync id
++ * SYNC_SIGNAL:  scalar in[0] = sync id, in[1] = value
++ * SYNC_QUERY:   scalar in[0] = sync id; scalar out[0] = value            */
++enum pg_wait_flags { PG_WAIT_ANY = 1u << 0 };
++struct pg_sync_wait_in {
++   uint32_t count;
++   uint32_t flags;           /* pg_wait_flags */
++   uint64_t abs_timeout_ns;  /* mach_absolute_time-based ns; UINT64_MAX = forever */
++   struct pg_sync_ref refs[PG_MAX_SYNCS];
++};
++PG_STATIC_ASSERT(sizeof(struct pg_sync_wait_in) == 16 + PG_MAX_SYNCS * 16,
++                 "pg_sync_wait_in layout");
++
++/* GPU_TIMESTAMP: scalar out[0] = PTIMER ns */
++
++#endif /* PASCALGPU_ABI_H */
+-- 
+2.39.5 (Apple Git-154)
+

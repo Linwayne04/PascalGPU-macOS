@@ -1,0 +1,68 @@
+From 985b8eedd0a600fc704950ff18f851d2af32f829 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 2 Nov 2026 20:41:41 +0800
+Subject: [PATCH 08/24] nvkmd/xnu: sync PascalGPU ABI v5
+
+---
+ src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h | 31 +++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+index 62c74b7..4d4adbc 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+@@ -29,7 +29,7 @@
+ #define PG_STATIC_ASSERT(c, m) _Static_assert(c, m)
+ #endif
+ 
+-#define PASCALGPU_ABI_VERSION 4u   /* v2: PEEK, v3: ACPI_ROM, v4: W1 */
++#define PASCALGPU_ABI_VERSION 5u   /* v2: PEEK, v3: ACPI_ROM, v4: W1, v5: W2 */
+ #define PASCALGPU_SERVICE_CLASS "org_hybridgpu_PascalGPU"
+ 
+ enum pg_selector {
+@@ -49,6 +49,7 @@ enum pg_selector {
+    PG_SEL_PEEK           = 13, /* v2: read-only BAR0 dwords (allowlisted) */
+    PG_SEL_ACPI_ROM       = 14, /* v3: VBIOS bytes via ACPI _ROM (no GPU access) */
+    PG_SEL_W1             = 15, /* v4: devinit via VBIOS PMU app (WRITES the GPU) */
++   PG_SEL_W2             = 16, /* v5: BAR1 aperture bring-up (WRITES the GPU) */
+    PG_SEL_COUNT
+ };
+ 
+@@ -206,6 +207,34 @@ PG_STATIC_ASSERT(sizeof(struct pg_sync_wait_in) == 16 + PG_MAX_SYNCS * 16,
+ #define PG_W1_EXECUTE 1u
+ #define PG_W1_MAGIC   0x57314445u   /* "W1DE" */
+ #define PG_W1_JOURNAL 64
++
++/* ---- W2 (v5): BAR1 aperture bring-up --------------------------------------
++ * scalar in[0] = PG_W2_DRY_RUN / PG_W2_EXECUTE, in[1] = PG_W2_MAGIC
++ * struct out = struct pg_w2_result
++ * Refuses unless a dry run succeeded earlier in this boot and W2 has not
++ * executed yet.  The engine itself refuses if devinit has not run. */
++#define PG_W2_DRY_RUN 0u
++#define PG_W2_EXECUTE 1u
++#define PG_W2_MAGIC   0x57324445u   /* "W2DE" */
++#define PG_W2_JOURNAL 32
++struct pg_w2_result {
++   int32_t  status;            /* enum w2_status (pascal_w2.h); <0 = kext refusal */
++   int32_t  step;
++   uint32_t writes;
++   uint32_t reg_before[5];     /* 0x1700 0x1704 0x170c 0x1710 0x1714 */
++   uint32_t window_off;        /* largest working BAR0 window offset + 1 */
++   uint32_t enable_wait_ms;
++   uint32_t bar1_gate;         /* 0x1710 after enable */
++   uint32_t bar1_sample[16];   /* first 64 bytes of the aperture */
++   uint32_t test_off;
++   uint32_t test_pattern, test_via_win, test_via_bar1;
++   uint32_t vpr_reg;           /* 0x100cd0 observed (VPR state) */
++   uint64_t hash4k_lo;         /* FNV-1a64 of BAR1 [0, 4 KiB) */
++   uint32_t test_ok;           /* bit0: BAR1->window, bit1: window->BAR1 */
++   uint32_t journal_n;
++   uint32_t journal[PG_W2_JOURNAL][2];
++};
++PG_STATIC_ASSERT(sizeof(struct pg_w2_result) == 400, "pg_w2_result layout");
+ struct pg_w1_result {
+    int32_t  status;            /* enum w1_status (pascal_w1.h); <0 = kext refusal */
+    int32_t  step;
+-- 
+2.39.5 (Apple Git-154)
+

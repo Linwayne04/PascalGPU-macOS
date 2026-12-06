@@ -1,0 +1,1161 @@
+From cf0662d0707f7d1cbc9232df794a47a2305f2a55 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Sat, 5 Dec 2026 21:55:30 +0800
+Subject: [PATCH 13/24] nvk/xnu: in-order dispatch lowering, no_cbuf on macOS,
+ PascalPost 0.32 QMD ext
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/nouveau/vulkan/nvk_physical_device.c      |   7 +
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h      |  22 +-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c  |  75 +-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c  |  44 +-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c |  25 +-
+ .../vulkan/nvkmd/xnu/nvkmd_xnu_submit.c       | 710 +++++++++---------
+ 6 files changed, 492 insertions(+), 391 deletions(-)
+
+diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+index 70cff49..f3ce9e5 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -1419,6 +1419,13 @@ nvk_create_physical_device_for_nvkmd(struct vk_instance *_instance,
+    pdev->nvkmd = nvkmd;
+    pdev->info = nvkmd->dev_info;
+    pdev->debug_flags = instance->debug_flags;
++#if DETECT_OS_APPLE
++   /* The XNU (PascalPost) transport maps exactly one constant buffer per
++    * dispatch: the root descriptor table as cbuf0.  Use NVK's upstream
++    * no_cbuf mode so descriptor sets and UBOs are read through global
++    * memory, which the job data window relocates. */
++   pdev->debug_flags |= NVK_DEBUG_NO_CBUF;
++#endif
+ 
+    pdev->nak = nak_compiler_create(&pdev->info);
+    if (pdev->nak == NULL) {
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+index 58b9644..61e0be9 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+@@ -55,6 +55,10 @@ struct nvkmd_xnu_pdev {
+     * header does not need IOKit). */
+    bool kernel;
+    uint32_t conn;
++   /* PascalPost >= 0.32.0 accepts the v4 QMD extension (flags == 3):
++    * shared memory, barrier count, SLM and CRS sizes.  Older binaries only
++    * accept flags == 1; dispatches needing those fields then fail closed. */
++   bool qmd_ext;
+ };
+ 
+ NVKMD_DECL_SUBCLASS(pdev, xnu);
+@@ -99,6 +103,12 @@ struct nvkmd_xnu_dev {
+     * QMD program offsets are relative to it. */
+    uint64_t prog_region;
+    uint64_t mem_seq;
++   /* Copied from the pdev at device creation. */
++   bool qmd_ext;
++   /* NVK_XNU_DUMP_JOBS=<dir>: write every lowered job as <dir>/job-N.pjob.
++    * In mock mode this lowers without submitting (offline validation). */
++   char *dump_dir;
++   uint64_t dispatch_seq;
+ };
+ 
+ NVKMD_DECL_SUBCLASS(dev, xnu);
+@@ -113,11 +123,13 @@ VkResult nvkmd_xnu_create_dev(struct nvkmd_pdev *pdev,
+ VkResult nvkmd_xnu_submit_signed_job(struct nvkmd_xnu_dev *dev,
+                                      struct vk_object_base *log_obj);
+ 
+-/* Lower one validated NVK push containing SEND_PCAS_A to a bounded
+- * PascalPost v4 job.  Unsupported descriptor/VM shapes fail closed. */
+-VkResult nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev,
+-                               struct vk_object_base *log_obj,
+-                               const uint32_t *dw, uint32_t ndw);
++/* Lower the dispatch described by the QMD at qmd_va (one SEND_PCAS_A) to a
++ * bounded PascalPost v4 job and run it synchronously, in push order.  Every
++ * referenced buffer is copied into the job data window and written back
++ * after a successful run.  Unsupported shapes fail closed. */
++VkResult nvkmd_xnu_dispatch(struct nvkmd_xnu_dev *dev,
++                            struct vk_object_base *log_obj,
++                            uint64_t qmd_va);
+ 
+ /* Translate a GPU VA range to host memory; NULL if not fully bound. */
+ void *nvkmd_xnu_dev_translate(struct nvkmd_xnu_dev *dev,
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+index 1336dfb..a3ca29a 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+@@ -16,6 +16,7 @@
+ #include "nv_push.h"
+ 
+ #include <inttypes.h>
++#include <stdlib.h>
+ 
+ /* QMD v2.1 field positions (Pascal; NAK uses clc0c0 QMDV02_01 for Pascal).
+  * Same MW() convention as nvk_sampler.c. */
+@@ -41,17 +42,25 @@ qmd_bits(const uint32_t *q, unsigned lo, unsigned hi)
+    return v;
+ }
+ 
+-static void handle_compute_method(struct nvkmd_xnu_dev *dev, uint32_t m, uint32_t data);
++static VkResult handle_compute_method(struct nvkmd_xnu_dev *dev,
++                                      struct vk_object_base *log_obj,
++                                      bool run, uint32_t m, uint32_t data);
+ 
+ /* Walk every method in a push buffer (header layout as in vk_push_print(),
+- * nv_push.c) and act on the ones the mock models:
+- *   subchannel 4 (copy engine) -> DMA emulation (always; affects memory)
+- *   subchannel 1 (compute)     -> program region + compute launch tracing */
+-static void
++ * nv_push.c) strictly in order:
++ *   subchannel 4 (copy engine) -> host DMA emulation (NVK memory is host
++ *                                 memory, so this is the real copy/fill)
++ *   subchannel 1 (compute)     -> program region; SEND_PCAS_A runs the
++ *                                 dispatch synchronously when `run` is set
++ * Executing at the method's position keeps "copy, dispatch, copy" and
++ * multi-dispatch command buffers in Vulkan submission order. */
++static VkResult
+ walk_push(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ctx *ctx,
++          struct vk_object_base *log_obj, bool run,
+           const uint32_t *dw, uint32_t ndw)
+ {
+-   for (uint32_t i = 0; i < ndw;) {
++   VkResult result = VK_SUCCESS;
++   for (uint32_t i = 0; i < ndw && result == VK_SUCCESS;) {
+       const uint32_t hdr = dw[i];
+       const uint32_t type = hdr >> 29;
+       const uint32_t subc = (hdr >> 13) & 0x7;
+@@ -67,37 +76,49 @@ walk_push(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ctx *ctx,
+          if (subc == CE_SUBC)
+             nvkmd_xnu_ce_method(dev, &ctx->ce, mthd, count);
+          else if (subc == PCAS_SUBC)
+-            handle_compute_method(dev, mthd, count);
++            result = handle_compute_method(dev, log_obj, run, mthd, count);
+          i += 1;
+          continue;
+       }
+-      for (uint32_t k = 0; k < count && i + 1 + k < ndw; k++) {
++      for (uint32_t k = 0; k < count && i + 1 + k < ndw && result == VK_SUCCESS; k++) {
+          uint32_t m = mthd;
+          if (type == 1) m += 4 * k;           /* INC */
+          else if (type == 5 && k > 0) m += 4; /* ONE_INC */
+          if (subc == CE_SUBC)
+             nvkmd_xnu_ce_method(dev, &ctx->ce, m, dw[i + 1 + k]);
+          else if (subc == PCAS_SUBC)
+-            handle_compute_method(dev, m, dw[i + 1 + k]);
++            result = handle_compute_method(dev, log_obj, run, m, dw[i + 1 + k]);
+       }
+       i += 1 + count;
+    }
++   return result;
+ }
+ 
+-static void
+-handle_compute_method(struct nvkmd_xnu_dev *dev, uint32_t m, uint32_t data)
++static void trace_compute_launch(struct nvkmd_xnu_dev *dev, uint64_t qmd_va);
++
++static VkResult
++handle_compute_method(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
++                      bool run, uint32_t m, uint32_t data)
+ {
+    if (m == PROG_REGION_A_MTHD) {
+       dev->prog_region = (dev->prog_region & 0xffffffffull) | ((uint64_t)data << 32);
+-      return;
++      return VK_SUCCESS;
+    }
+    if (m == PROG_REGION_B_MTHD) {
+       dev->prog_region = (dev->prog_region & ~0xffffffffull) | data;
+-      return;
++      return VK_SUCCESS;
+    }
+-   if (m != PCAS_A_MTHD || dev->trace == NULL)
+-      return;
++   if (m != PCAS_A_MTHD)
++      return VK_SUCCESS;
+    const uint64_t qmd_va = (uint64_t)data << 8;
++   if (dev->trace)
++      trace_compute_launch(dev, qmd_va);
++   return run ? nvkmd_xnu_dispatch(dev, log_obj, qmd_va) : VK_SUCCESS;
++}
++
++static void
++trace_compute_launch(struct nvkmd_xnu_dev *dev, uint64_t qmd_va)
++{
+    const uint32_t *q = nvkmd_xnu_dev_translate(dev, qmd_va, 256);
+    fprintf(dev->trace, "  >> compute launch: QMD @ 0x%" PRIx64, qmd_va);
+    if (q == NULL) {
+@@ -219,25 +240,27 @@ nvkmd_xnu_ctx_exec(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
+             vk_push_print(dev->trace, &push, &dev->base.pdev->dev_info);
+          }
+       }
+-      /* "Execute": copy-engine DMA emulation + launch tracing. */
++      /* Execute in order: copy-engine emulation and, on a live session (or
++       * with NVK_XNU_DUMP_JOBS), every dispatch at its position.  The
++       * explicit NVK_XNU_PJOB diagnostic path replaces automatic lowering. */
++      const char *explicit_job = getenv("NVK_XNU_PJOB");
++      const bool explicit = explicit_job && explicit_job[0];
++      const bool run = !explicit && (dev->session_open || dev->dump_dir);
++      VkResult walk = VK_SUCCESS;
+       if (dw != NULL)
+-         walk_push(dev, ctx, dw, e->size_B / 4);
++         walk = walk_push(dev, ctx, log_obj, run, dw, e->size_B / 4);
+       if (dev->trace)
+          fflush(dev->trace);
+       simple_mtx_unlock(&dev->trace_mutex);
+ 
+       if (dw == NULL)
+          return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
+-                          "nvkmd/xnu mock: push at 0x%" PRIx64 " not bound",
++                          "nvkmd/xnu: push at 0x%" PRIx64 " not bound",
+                           e->addr);
+-
+-      if (dev->session_open) {
+-         /* A live device must never report completion for the host walk.  The
+-          * signed-job bridge is an explicit opt-in until complete NVK
+-          * push-to-pjob lowering is available; otherwise fail closed with a
+-          * precise gate rather than pretending this was a GPU submit. */
+-         VkResult submit = nvkmd_xnu_submit_push(dev, log_obj, dw,
+-                                                 e->size_B / 4);
++      if (walk != VK_SUCCESS)
++         return walk;
++      if (explicit && dev->session_open) {
++         VkResult submit = nvkmd_xnu_submit_signed_job(dev, log_obj);
+          if (submit != VK_SUCCESS)
+             return submit;
+       }
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+index d098602..f9c1241 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+@@ -32,6 +32,10 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+    dev->base.va_end = NVKMD_XNU_REPLAY_HEAP_END;
+    dev->conn = pdev->conn;
+    dev->session_open = false;
++   dev->qmd_ext = pdev->qmd_ext;
++   const char *dump_dir = debug_get_option("NVK_XNU_DUMP_JOBS", NULL);
++   if (dump_dir != NULL && dump_dir[0] != '\0')
++      dev->dump_dir = strdup(dump_dir);
+ 
+    if (pdev->kernel) {
+       if (!pdev->conn) {
+@@ -39,14 +43,37 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+          return vk_errorf(log_obj, VK_ERROR_NOT_PERMITTED,
+                           "nvkmd/xnu: PascalPost restricted UserClient unavailable");
+       }
+-      uint64_t out[2] = {0, 0};
+-      uint32_t out_count = 2;
++      /* PascalPost's session (selector 6) bootstraps ACR/SEC2, FECS/GPCCS,
++       * the golden context and the GR channel; that chain runs once per GPU
++       * reset.  Reuse an already-open session (selector 9 state 1) so that
++       * successive Vulkan processes share it, open it when closed (state 0),
++       * and fail closed when a previous fault left it blocked (state 2:
++       * an administrator must run the PascalPost reset/prepare sequence). */
++      uint64_t st[4] = {0, 0, 0, 0};
++      uint32_t st_count = 4;
+       kern_return_t kr = IOConnectCallScalarMethod(
+-         pdev->conn, 6, NULL, 0, out, &out_count);
+-      if (kr != KERN_SUCCESS || out_count != 2 || out[0] != 1) {
++         pdev->conn, 9, NULL, 0, st, &st_count);
++      if (kr != KERN_SUCCESS || st_count != 4) {
+          FREE(dev);
+          return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
+-                          "nvkmd/xnu: PascalPost restricted compute session unavailable (kr=0x%x)", kr);
++                          "nvkmd/xnu: PascalPost session status unavailable (kr=0x%x)", kr);
++      }
++      if (st[0] == 2) {
++         FREE(dev);
++         return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
++                          "nvkmd/xnu: PascalPost session is blocked after a GPU "
++                          "fault; run the PascalPost reset and prepare sequence");
++      }
++      if (st[0] != 1) {
++         uint64_t out[2] = {0, 0};
++         uint32_t out_count = 2;
++         kr = IOConnectCallScalarMethod(pdev->conn, 6, NULL, 0, out, &out_count);
++         if (kr != KERN_SUCCESS || out_count != 2 || out[0] != 1) {
++            FREE(dev);
++            return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                             "nvkmd/xnu: PascalPost compute session unavailable "
++                             "(kr=0x%x); the GPU may need the prepare sequence", kr);
++         }
+       }
+       dev->session_open = true;
+    }
+@@ -88,12 +115,17 @@ nvkmd_xnu_dev_destroy(struct nvkmd_dev *_dev)
+ {
+    struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_dev);
+ 
+-   if (dev->session_open && dev->conn) {
++   /* Keep the session open for the next Vulkan process: closing it would
++    * require a full GPU reset before selector 6 can run again.  Set
++    * NVK_XNU_CLOSE_SESSION=1 to close it explicitly. */
++   if (dev->session_open && dev->conn &&
++       debug_get_bool_option("NVK_XNU_CLOSE_SESSION", false)) {
+       uint64_t out = 0;
+       uint32_t out_count = 1;
+       (void)IOConnectCallScalarMethod(dev->conn, 8, NULL, 0, &out, &out_count);
+    }
+ 
++   free(dev->dump_dir);
+    if (dev->trace) {
+       fprintf(dev->trace, "# end: %" PRIu64 " execs, %u live bindings\n",
+               dev->exec_seq, dev->bind_count);
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+index 305e36f..73d0cf5 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+@@ -49,7 +49,7 @@ static const struct nv_device_info gp107m_mock_info = {
+  * discovery therefore reads only the published IORegistry identity; it does
+  * not open a privileged connection or infer a GPU from the SMBIOS. */
+ static VkResult
+-query_registry_device(struct nv_device_info *info)
++query_registry_device(struct nv_device_info *info, bool *qmd_ext)
+ {
+    io_service_t svc = IOServiceGetMatchingService(
+       kIOMainPortDefault, IOServiceMatching("PascalPost"));
+@@ -74,6 +74,18 @@ query_registry_device(struct nv_device_info *info)
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+    }
+ 
++   /* Capability gate for the v4 QMD extension: the kernel publishes its
++    * version; anything older than 0.32.0 receives only flags == 1 jobs. */
++   *qmd_ext = false;
++   CFStringRef version = (CFStringRef)CFDictionaryGetValue(
++      props, CFSTR("PS-version"));
++   char ver[32] = {0};
++   unsigned maj = 0, min = 0, pat = 0;
++   if (version != NULL && CFGetTypeID(version) == CFStringGetTypeID() &&
++       CFStringGetCString(version, ver, sizeof(ver), kCFStringEncodingASCII) &&
++       sscanf(ver, "%u.%u.%u", &maj, &min, &pat) == 3)
++      *qmd_ext = maj > 0 || min >= 32;
++
+    /* These values are accepted only after the PCI identity above matches the
+     * live PascalPost service.  They are topology values from the same
+     * GP107M device, not a Dell/SMBIOS fallback. */
+@@ -100,11 +112,12 @@ open_pascalpost_userclient(void)
+ /* Ask PascalGPU.kext for the device.  Returns VK_ERROR_INCOMPATIBLE_DRIVER
+  * (=> zero GPUs) when the kext is absent or not yet able to run work. */
+ static VkResult
+-query_kernel_device(struct nv_device_info *info, uint32_t *conn_out)
++query_kernel_device(struct nv_device_info *info, uint32_t *conn_out,
++                    bool *qmd_ext)
+ {
+    /* Registry discovery is unprivileged; the restricted UserClient is opened
+     * only after the live PCI identity matches. */
+-   if (query_registry_device(info) == VK_SUCCESS) {
++   if (query_registry_device(info, qmd_ext) == VK_SUCCESS) {
+       *conn_out = open_pascalpost_userclient();
+       /* Keep truthful physical-device enumeration available while an older
+        * root-only PascalPost binary is still loaded.  Device creation below
+@@ -178,8 +191,9 @@ nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
+ 
+    struct nv_device_info info = gp107m_mock_info;
+    uint32_t conn = 0;
++   bool qmd_ext = false;
+    if (!mock) {
+-      VkResult r = query_kernel_device(&info, &conn);
++      VkResult r = query_kernel_device(&info, &conn, &qmd_ext);
+       if (r != VK_SUCCESS)
+          return r;
+    }
+@@ -193,6 +207,9 @@ nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
+ 
+    pdev->kernel = !mock;
+    pdev->conn = conn;
++   /* The mock models the newest kernel so offline lowering (job dumps)
++    * exercises the full QMD extension. */
++   pdev->qmd_ext = mock ? true : qmd_ext;
+    pdev->base.ops = &nvkmd_xnu_pdev_ops;
+    pdev->base.debug_flags = debug_flags;
+    pdev->base.dev_info = info;
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+index a470cd8..732fd49 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+@@ -3,9 +3,10 @@
+  *
+  * PascalPost/XNU submission bridge.  PascalPost remains the owner of BAR1,
+  * page tables, GPFIFO and GPU completion.  NVK never receives an MMIO or
+- * physical-memory capability.  A caller must opt in with NVK_XNU_PJOB and
+- * provide a signed version-4 job; the kernel re-validates the header and
+- * SHA-256 before touching the GPU.
++ * physical-memory capability.  Every dispatch is lowered to a signed
++ * version-4 job (nvkmd_xnu_dispatch); NVK_XNU_PJOB keeps the explicit
++ * pre-built-job path for diagnostics.  The kernel re-validates the header
++ * and SHA-256 before touching the GPU.
+  */
+ #include "nvkmd_xnu.h"
+ #include "nvk_cmd_buffer.h"
+@@ -44,37 +45,6 @@ put32(uint8_t *p, uint32_t v)
+    p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24;
+ }
+ 
+-static uint32_t
+-bound_bytes(struct nvkmd_xnu_dev *dev, uint64_t va)
+-{
+-   for (uint32_t i = 0; i < dev->bind_count; i++) {
+-      const struct nvkmd_xnu_binding *b = &dev->binds[i];
+-      if (va >= b->va && va < b->va + b->range_B)
+-         return (uint32_t)MIN2(b->range_B - (va - b->va), 0x10000ull);
+-   }
+-   return 0;
+-}
+-
+-static VkResult
+-add_bound_bda(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+-              uint64_t *bda, uint32_t *bda_size, uint32_t *bda_count,
+-              uint64_t va)
+-{
+-   if (!va || !bound_bytes(dev, va))
+-      return VK_SUCCESS;
+-   for (uint32_t i = 0; i < *bda_count; i++)
+-      if (bda[i] == va)
+-         return VK_SUCCESS;
+-   if (*bda_count == 32)
+-      return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
+-   bda[*bda_count] = va;
+-   bda_size[*bda_count] = bound_bytes(dev, va) & ~0xfffu;
+-   if (!bda_size[*bda_count])
+-      bda_size[*bda_count] = 0x1000;
+-   (*bda_count)++;
+-   return VK_SUCCESS;
+-}
+-
+ static VkResult
+ submit_job_bytes(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+                  const uint8_t *job, size_t job_len,
+@@ -86,7 +56,9 @@ submit_job_bytes(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+    uint64_t scalar_out[4] = {0};
+    uint32_t scalar_count = 4;
+    size_t output_len = olen;
+-   uint8_t *output = calloc(1, output_len);
++   /* v4 jobs may legally have no output range (pure side-effect-free
++    * dispatch); keep a valid allocation for the uniform free path. */
++   uint8_t *output = calloc(1, output_len ? output_len : 4);
+    if (output == NULL)
+       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+    kern_return_t kr = IOConnectCallMethod(dev->conn, PP_CP_RUN,
+@@ -195,369 +167,407 @@ nvkmd_xnu_submit_signed_job(struct nvkmd_xnu_dev *dev,
+    return result;
+ }
+ 
+-VkResult
+-nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+-                      const uint32_t *dw, uint32_t ndw)
++
++/* ------------------------------------------------------------------------
++ * In-order dispatch lowering (PascalPost v4 data window).
++ *
++ * PascalPost owns the GPU VM.  Each dispatch is copied into one bounded
++ * job: code at kJbCodeVa, the NVK root descriptor table as cbuf0, and every
++ * buffer the dispatch can reach in a single data window mapped at
++ * PP_DATA_VA.  Addresses are relocated per VM *binding*, so several
++ * descriptors or BDAs pointing into the same buffer (at any offset) alias
++ * the same window bytes exactly as they alias on a real GPU.  After a
++ * successful run every buffer region is written back; descriptor-set copies
++ * (which contain relocated addresses) are never written back.
++ * ------------------------------------------------------------------------ */
++
++#define PP_DATA_VA        0x01000000ull
++#define PP_DATA_MAX       0x4000000u     /* kJbDataMax */
++#define PP_CODE_MAX       0xF000u        /* kJbCodeMax - 0x1000 */
++#define PP_PARAM_MAX      0x1000u        /* kJbParMax */
++#define PP_UNKNOWN_EXTENT (16u << 20)    /* BDA without a size hint */
++#define PP_MAX_REGIONS    64
++/* QMD extension limits; must match PascalPost 0.32.0 (kJbSmemMax ...). */
++#define PP_SMEM_MAX       0xC000u
++#define PP_BAR_MAX        16u
++#define PP_SLM_MAX        64u
++#define PP_CRS_MAX        0x800u
++
++struct pp_region {
++   uint64_t bind_va;    /* identity of the VM binding */
++   uint64_t bind_end;
++   uint8_t *bind_host;  /* host pointer of bind_va */
++   uint64_t lo, hi;     /* VA range copied into the window */
++   uint32_t off;        /* data-window offset of lo */
++   uint32_t win;        /* page-rounded window size */
++   bool is_set;
++   bool is_buffer;
++};
++
++struct pp_lower {
++   struct pp_region r[PP_MAX_REGIONS];
++   uint32_t count;
++   bool overflow;
++};
++
++static bool
++find_binding(struct nvkmd_xnu_dev *dev, uint64_t va,
++             uint64_t *bva, uint64_t *bend, uint8_t **bhost)
+ {
+-   const char *explicit_job = getenv("NVK_XNU_PJOB");
+-   if (explicit_job && explicit_job[0])
+-      return nvkmd_xnu_submit_signed_job(dev, log_obj);
+-   if (!dev->session_open || !dev->conn)
+-      return vk_error(log_obj, VK_ERROR_NOT_PERMITTED);
+-
+-   uint64_t qmd_va = 0;
+-   for (uint32_t i = 0; i < ndw; i++) {
+-      uint32_t hdr = dw[i], type = hdr >> 29;
+-      uint32_t subc = (hdr >> 13) & 7, mthd = (hdr & 0xfff) << 2;
+-      uint32_t count = type == 4 ? 0 : ((hdr >> 16) & 0x1fff);
+-      if (type == 4 && subc == 1 && mthd == 0x2b4)
+-         qmd_va = (uint64_t)(hdr >> 18) << 8;
+-      if (type != 4 && subc == 1 && mthd == 0x2b4 && count >= 1 && i + 1 < ndw)
+-         qmd_va = (uint64_t)dw[i + 1] << 8;
+-      if (type == 4) i += 1;
+-      else i += count;
++   bool found = false;
++   simple_mtx_lock(&dev->bind_mutex);
++   for (uint32_t i = 0; i < dev->bind_count; i++) {
++      const struct nvkmd_xnu_binding *b = &dev->binds[i];
++      if (va >= b->va && va < b->va + b->range_B) {
++         *bva = b->va;
++         *bend = b->va + b->range_B;
++         *bhost = (uint8_t *)b->mem->host + b->mem_offset_B;
++         found = true;
++         break;
++      }
+    }
+-   if (!qmd_va) {
+-      /* Configuration/cache methods are carried by the same NVK push stream,
+-       * but do not represent a dispatch.  They are kept in the validated
+-       * trace and consumed by the PascalPost session setup; only a concrete
+-       * QMD launch is lowered to selector 7. */
+-      if (dev->trace)
+-      {
+-         fprintf(dev->trace, "  >> non-dispatch push: no selector-7 job\n");
+-         fflush(dev->trace);
++   simple_mtx_unlock(&dev->bind_mutex);
++   return found;
++}
++
++/* Record that the dispatch may touch [va, va + extent).  extent == 0 means
++ * "unknown" (a raw BDA in push constants): cover up to PP_UNKNOWN_EXTENT of
++ * the binding.  Values that are not inside any binding are ignored; they are
++ * scalars, not addresses. */
++static void
++add_ref(struct nvkmd_xnu_dev *dev, struct pp_lower *L,
++        uint64_t va, uint64_t extent, bool is_set)
++{
++   uint64_t bva, bend; uint8_t *bhost;
++   if (!va || !find_binding(dev, va, &bva, &bend, &bhost))
++      return;
++   uint64_t lo = MAX2(bva, va & ~0xfffull);
++   uint64_t hi = extent ? va + extent : lo + PP_UNKNOWN_EXTENT;
++   if (hi > bend || hi < va)
++      hi = bend;
++   for (uint32_t i = 0; i < L->count; i++) {
++      struct pp_region *r = &L->r[i];
++      if (r->bind_va != bva)
++         continue;
++      r->lo = MIN2(r->lo, lo);
++      r->hi = MAX2(r->hi, hi);
++      r->is_set |= is_set;
++      r->is_buffer |= !is_set;
++      return;
++   }
++   if (L->count == PP_MAX_REGIONS) {
++      L->overflow = true;
++      return;
++   }
++   L->r[L->count++] = (struct pp_region) {
++      .bind_va = bva, .bind_end = bend, .bind_host = bhost,
++      .lo = lo, .hi = hi, .is_set = is_set, .is_buffer = !is_set,
++   };
++}
++
++static bool
++reloc(const struct pp_lower *L, uint64_t va, uint64_t *out)
++{
++   for (uint32_t i = 0; i < L->count; i++) {
++      const struct pp_region *r = &L->r[i];
++      if (va >= r->lo && va <= r->lo + r->win) {
++         *out = PP_DATA_VA + r->off + (va - r->lo);
++         return true;
+       }
+-      return VK_SUCCESS;
+    }
++   return false;
++}
++
++static void
++reloc_words(const struct pp_lower *L, uint8_t *p, uint32_t len)
++{
++   for (uint32_t off = 0; off + 8 <= len; off += 8) {
++      uint64_t va, nva;
++      memcpy(&va, p + off, 8);
++      if (va && reloc(L, va, &nva))
++         memcpy(p + off, &nva, 8);
++   }
++}
++
++static VkResult
++dump_job(struct nvkmd_xnu_dev *dev, const uint8_t *job, uint32_t len)
++{
++   char path[1024];
++   snprintf(path, sizeof(path), "%s/job-%04" PRIu64 ".pjob",
++            dev->dump_dir, dev->dispatch_seq);
++   FILE *f = fopen(path, "wb");
++   if (!f)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   size_t w = fwrite(job, 1, len, f);
++   fclose(f);
++   if (dev->trace)
++      fprintf(dev->trace, "  >> job dumped: %s (%u B)\n", path, len);
++   return w == len ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
++}
++
++VkResult
++nvkmd_xnu_dispatch(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
++                   uint64_t qmd_va)
++{
++   dev->dispatch_seq++;
+    const uint32_t *qmd = nvkmd_xnu_dev_translate(dev, qmd_va, 256);
+-   if (!qmd) {
+-      if (dev->trace) fprintf(dev->trace, "  !! auto-lower QMD not bound 0x%" PRIx64 "\n", qmd_va);
++   if (!qmd)
+       return vk_errorf(log_obj, VK_ERROR_VALIDATION_FAILED_EXT,
+-                       "nvkmd/xnu: QMD is not fully VM-bound");
+-   }
+-   uint64_t code_va = dev->prog_region +
++                       "nvkmd/xnu: QMD 0x%" PRIx64 " is not fully VM-bound", qmd_va);
++
++   /* ---- shader code ---------------------------------------------------- */
++   const uint64_t code_va = dev->prog_region +
+       QMD_GET(qmd, NVC0C0_QMDV02_01_PROGRAM_OFFSET);
+-   uint32_t code_len = bound_bytes(dev, code_va) & ~31u;
+-   const uint8_t *code = nvkmd_xnu_dev_translate(dev, code_va, code_len);
+-   if (!code || code_len < 32)
++   uint64_t cbva, cbend; uint8_t *cbhost;
++   if (!dev->prog_region || !find_binding(dev, code_va, &cbva, &cbend, &cbhost))
+       return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
+-                       "nvkmd/xnu: shader code is not in a supported VM binding");
+-   uint32_t grid[3] = {
++                       "nvkmd/xnu: shader code is not VM-bound");
++   /* The real shader size is not in the QMD; take the rest of the shader-heap
++    * binding up to the kernel's code limit.  Trailing bytes are never
++    * executed (NAK ends every program with EXIT + BRA self). */
++   const uint32_t code_len = (uint32_t)MIN2(cbend - code_va, (uint64_t)PP_CODE_MAX) & ~31u;
++   const uint8_t *code = cbhost + (code_va - cbva);
++   if (code_len < 32)
++      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                       "nvkmd/xnu: shader code binding too small");
++
++   /* ---- launch shape ---------------------------------------------------- */
++   const uint32_t grid[3] = {
+       (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_CTA_RASTER_WIDTH),
+       (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_CTA_RASTER_HEIGHT),
+       (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_CTA_RASTER_DEPTH),
+    };
+-   uint32_t block[3] = {
++   const uint32_t block[3] = {
+       (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_CTA_THREAD_DIMENSION0),
+       (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_CTA_THREAD_DIMENSION1),
+       (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_CTA_THREAD_DIMENSION2),
+    };
+-   if (!grid[0] || !grid[1] || !grid[2] || !block[0] || !block[1] || !block[2] ||
+-       (uint64_t)block[0] * block[1] * block[2] > 1024)
+-      return vk_errorf(log_obj, VK_ERROR_VALIDATION_FAILED_EXT,
+-                       "nvkmd/xnu: unsupported QMD grid/block");
++   /* A zero-sized dispatch is legal Vulkan and does nothing. */
++   if (!grid[0] || !grid[1] || !grid[2])
++      return VK_SUCCESS;
++   const uint64_t threads = (uint64_t)block[0] * block[1] * block[2];
++   const uint64_t groups = (uint64_t)grid[0] * grid[1] * grid[2];
++   if (!threads || threads > 1024 || grid[0] > 65535 || grid[1] > 65535 ||
++       grid[2] > 65535 || groups > 16777216 || groups * threads > 16777216)
++      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                       "nvkmd/xnu: dispatch %ux%ux%u x %ux%ux%u exceeds PascalPost limits",
++                       grid[0], grid[1], grid[2], block[0], block[1], block[2]);
++   const uint32_t regs = (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_REGISTER_COUNT);
++   if (!regs || regs > 64)
++      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                       "nvkmd/xnu: shader uses %u registers (PascalPost limit 64)", regs);
++
++   /* ---- QMD extension (shared memory, barriers, SLM, CRS) -------------- */
++   const uint32_t smem = (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_SHARED_MEMORY_SIZE);
++   const uint32_t bars = (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_BARRIER_COUNT);
++   const uint32_t slm = (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_SHADER_LOCAL_MEMORY_LOW_SIZE);
++   const uint32_t slm_hi = (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_SHADER_LOCAL_MEMORY_HIGH_SIZE);
++   const uint32_t crs = (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_SHADER_LOCAL_MEMORY_CRS_SIZE);
++   if (smem > PP_SMEM_MAX || bars > PP_BAR_MAX || slm > PP_SLM_MAX || slm_hi ||
++       crs > PP_CRS_MAX)
++      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                       "nvkmd/xnu: shader resources exceed PascalPost limits "
++                       "(smem %u, barriers %u, slm %u/%u, crs %u)",
++                       smem, bars, slm, slm_hi, crs);
++   if (!dev->qmd_ext && (smem || bars || slm))
++      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                       "nvkmd/xnu: shared memory/barriers/local memory need "
++                       "PascalPost >= 0.32.0");
+ 
++   /* ---- constant buffers: only the root table (NVK no_cbuf mode) -------- */
+    uint64_t root_va = 0;
+    for (unsigned ci = 0; ci < 16; ci++) {
+-      uint64_t va = QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_ADDR_LOWER(ci)) |
++      if (!QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_VALID(ci)))
++         continue;
++      const uint64_t va =
++         QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_ADDR_LOWER(ci)) |
+          (QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_ADDR_UPPER(ci)) << 32);
+-      uint64_t valid = QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_VALID(ci));
+-      if (dev->trace && valid)
+-         fprintf(dev->trace, "  >> qmd cbuf%u va=0x%" PRIx64 " size=%" PRIu64 "\n",
+-                 ci, va, QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_SIZE_SHIFTED4(ci)) << 4);
+-      if (valid && !root_va)
+-         root_va = va;
++      if (ci != 0)
++         return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                          "nvkmd/xnu: cbuf%u is bound; the PascalPost transport "
++                          "requires NVK no_cbuf mode", ci);
++      root_va = va;
+    }
+-   const uint8_t *root = nvkmd_xnu_dev_translate(dev, root_va,
+-                                                  sizeof(struct nvk_root_descriptor_table));
+-   if (!root) {
+-      if (dev->trace) fprintf(dev->trace, "  !! auto-lower root not bound 0x%" PRIx64 "\n", root_va);
++   const uint32_t root_size = sizeof(struct nvk_root_descriptor_table);
++   const uint32_t param_len = (root_size + 15u) & ~15u;
++   const uint8_t *root = root_va ?
++      nvkmd_xnu_dev_translate(dev, root_va, root_size) : NULL;
++   if (!root || param_len > PP_PARAM_MAX)
+       return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
+-                       "nvkmd/xnu: root descriptor table is not VM-bound");
+-   }
+-   /* Keep the transport coupled to Mesa's actual ABI rather than a copied
+-    * magic offset.  The fixed Mesa 25.2 build currently evaluates this to
+-    * 0x28; the compile-time layout is the source of truth and a future
+-    * layout change will be visible in the generated job trace. */
+-   const uint32_t root_push_offset = offsetof(struct nvk_root_descriptor_table, push);
+-   const uint32_t root_table_size = sizeof(struct nvk_root_descriptor_table);
+-   if (root_push_offset + sizeof(uint64_t) > 0x1000 || root_table_size > 0x1000)
+-      return vk_error(log_obj, VK_ERROR_INCOMPATIBLE_DRIVER);
+-   /* Collect the BDA values actually present in the client push constants.
+-    * We only accept values that are fully backed by a live NVK VM binding;
+-    * scalar push constants are ignored.  The bounded v4 transport has one
+-    * contiguous data window, so each distinct BDA receives a page-aligned
+-    * slice and is relocated in the copied root table. */
+-   uint64_t bda[32] = {};
+-   uint32_t bda_size[32] = {}, bda_off[32] = {}, bda_count = 0;
+-   uint64_t output_va = 0;
+-   uint64_t set_va[32] = {};
+-   uint32_t set_size[32] = {}, set_off[32] = {}, set_count = 0;
+-   uint32_t cbuf_index[15] = {}, cbuf_size[15] = {}, cbuf_count = 0;
+-   uint64_t cbuf_va[15] = {}, cbuf_reloc[15] = {};
+-   const uint32_t root_sets_offset = offsetof(struct nvk_root_descriptor_table, sets);
+-   const uint32_t root_dyn_offset = offsetof(struct nvk_root_descriptor_table, dynamic_buffers);
+-
+-   /* A Pascal NVK descriptor set is a VM-backed array of 16-byte buffer
+-    * descriptors.  Preserve the set itself in the bounded v4 data window;
+-    * do not reduce descriptors to a shader-name or fixed-BDA special case. */
++                       "nvkmd/xnu: root descriptor table unavailable");
++   const uint32_t push_off = offsetof(struct nvk_root_descriptor_table, push);
++   const uint32_t sets_off = offsetof(struct nvk_root_descriptor_table, sets);
++   const uint32_t dyn_off = offsetof(struct nvk_root_descriptor_table, dynamic_buffers);
++
++   /* ---- collect every reachable buffer --------------------------------- */
++   struct pp_lower *L = calloc(1, sizeof(*L));
++   if (!L)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+    for (uint32_t si = 0; si < NVK_MAX_SETS; si++) {
+-      uint64_t va = 0; uint32_t size = 0;
+-      memcpy(&va, root + root_sets_offset + si * 16, sizeof(va));
+-      memcpy(&size, root + root_sets_offset + si * 16 + 8, sizeof(size));
+-      if (!va || !size || !bound_bytes(dev, va))
+-         continue;
+-      uint32_t copy_size = MIN2(size, 0x10000u);
+-      if (dev->trace)
+-         fprintf(dev->trace, "  >> root set%u va=0x%" PRIx64 " size=0x%x bound=0x%x\n",
+-                 si, va, size, bound_bytes(dev, va));
+-      if (set_count == ARRAY_SIZE(set_va) || !nvkmd_xnu_dev_translate(dev, va, copy_size)) {
+-         if (dev->trace)
+-            fprintf(dev->trace, "  !! descriptor set not fully VM-bound va=0x%" PRIx64 " len=0x%x\n",
+-                    va, copy_size);
+-         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
+-      }
+-      set_va[set_count] = va;
+-      set_size[set_count] = copy_size;
+-      set_count++;
++      struct nvk_buffer_address a;
++      memcpy(&a, root + sets_off + si * sizeof(a), sizeof(a));
++      if (a.base_addr && a.size)
++         add_ref(dev, L, a.base_addr, a.size, true);
+    }
+-
+-   for (uint32_t off = root_push_offset;
+-        off + sizeof(uint64_t) <= root_push_offset + NVK_MAX_PUSH_SIZE;
+-        off += sizeof(uint64_t)) {
+-      uint64_t va = 0;
+-      memcpy(&va, root + off, sizeof(va));
+-      if (va && bound_bytes(dev, va))
+-         output_va = va;
+-      VkResult ar = add_bound_bda(dev, log_obj, bda, bda_size, &bda_count, va);
+-      if (ar != VK_SUCCESS)
+-         return ar;
++   for (uint32_t off = 0; off + 8 <= NVK_MAX_PUSH_SIZE; off += 8) {
++      uint64_t va;
++      memcpy(&va, root + push_off + off, 8);
++      add_ref(dev, L, va, 0, false);
+    }
+    for (uint32_t di = 0; di < NVK_MAX_DYNAMIC_BUFFERS; di++) {
+-      uint64_t va = 0;
+-      memcpy(&va, root + root_dyn_offset + di * 16, sizeof(va));
+-      VkResult ar = add_bound_bda(dev, log_obj, bda, bda_size, &bda_count, va);
+-      if (ar != VK_SUCCESS)
+-         return ar;
+-   }
+-   for (uint32_t si = 0; si < set_count; si++) {
+-      const uint8_t *set = nvkmd_xnu_dev_translate(dev, set_va[si], set_size[si]);
+-      if (!set) {
+-         if (dev->trace)
+-            fprintf(dev->trace, "  !! descriptor set disappeared va=0x%" PRIx64 " len=0x%x\n",
+-                    set_va[si], set_size[si]);
+-         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
+-      }
+-      for (uint32_t off = 0; off + sizeof(uint64_t) <= set_size[si]; off += 16) {
+-         uint64_t va = 0;
+-         memcpy(&va, set + off, sizeof(va));
+-         if (va && bound_bytes(dev, va))
+-            output_va = va;
+-         VkResult ar = add_bound_bda(dev, log_obj, bda, bda_size, &bda_count, va);
+-         if (ar != VK_SUCCESS)
+-            return ar;
+-      }
+-   }
+-   if (dev->trace) {
+-      fprintf(dev->trace, "  >> root words:");
+-      for (unsigned ri = 0; ri < 16; ri++) {
+-         uint32_t rv; memcpy(&rv, root + ri * 4, 4);
+-         fprintf(dev->trace, " %08x", rv);
+-      }
+-      fprintf(dev->trace, "\n");
+-   }
+-   if (!bda_count) {
+-      if (dev->trace) fprintf(dev->trace, "  !! auto-lower no bound BDA in push constants\n");
+-      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
+-                       "nvkmd/xnu: automatic lowering needs one bound BDA buffer");
++      struct nvk_buffer_address a;
++      memcpy(&a, root + dyn_off + di * sizeof(a), sizeof(a));
++      if (a.base_addr)
++         add_ref(dev, L, a.base_addr, a.size, false);
+    }
+-
+-   /* PascalPost's original v4 header describes one root cbuf.  Preserve the
+-    * additional live QMD cbuf bindings in a small, signed trailer appended to
+-    * the root table; the KMD consumes this trailer when it builds QMD. */
+-   for (uint32_t ci = 1; ci < 16; ci++) {
+-      uint64_t va = QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_ADDR_LOWER(ci)) |
+-         (QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_ADDR_UPPER(ci)) << 32);
+-      uint64_t valid = QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_VALID(ci));
+-      if (!valid)
++   /* Buffer descriptors inside each bound set (Pascal: nvk_buffer_address,
++    * 16-byte aligned).  Scan 8-byte words so mixed layouts are covered. */
++   const uint32_t set_regions = L->count;
++   for (uint32_t i = 0; i < set_regions; i++) {
++      const struct pp_region r = L->r[i];
++      if (!r.is_set)
+          continue;
+-      uint64_t size64 = QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_SIZE_SHIFTED4(ci)) << 4;
+-      if (cbuf_count == ARRAY_SIZE(cbuf_index) || !va || size64 > 0x10000u)
+-         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
+-      cbuf_index[cbuf_count] = ci;
+-      cbuf_va[cbuf_count] = va;
+-      cbuf_size[cbuf_count] = (uint32_t)size64;
+-      cbuf_count++;
+-   }
+-
+-   /* Keep the first data page unused.  PascalPost maps the v4 window at
+-    * 0x01000000; leaving page zero empty also catches accidental null-like
+-    * descriptor accesses instead of aliasing them with a valid BO. */
+-   uint32_t data_len = 0x1000;
+-   for (uint32_t i = 0; i < set_count; i++) {
+-      set_off[i] = data_len;
+-      if (data_len > 0x4000000 - set_size[i])
+-         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
+-      data_len += set_size[i];
++      const uint8_t *p = r.bind_host + (r.lo - r.bind_va);
++      for (uint64_t off = 0; off + 8 <= r.hi - r.lo; off += 8) {
++         uint64_t va; uint32_t size = 0;
++         memcpy(&va, p + off, 8);
++         if ((off & 15) == 0 && off + 12 <= r.hi - r.lo)
++            memcpy(&size, p + off + 8, 4);
++         add_ref(dev, L, va, size, false);
++      }
+    }
+-   data_len = (data_len + 0xfffu) & ~0xfffu;
+-   for (uint32_t i = 0; i < bda_count; i++) {
+-      bda_off[i] = data_len;
+-      if (bda_size[i] > 0x10000 || data_len > 0x4000000 - bda_size[i])
+-         return vk_errorf(log_obj, VK_ERROR_VALIDATION_FAILED_EXT,
+-                          "nvkmd/xnu: BDA data window exceeds PascalPost bounds");
+-      data_len += bda_size[i];
++   VkResult result = VK_SUCCESS;
++   if (L->overflow) {
++      result = vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                         "nvkmd/xnu: dispatch references more than %u bindings",
++                         PP_MAX_REGIONS);
++      goto out_free_L;
+    }
+-   const uint32_t cbuf_trailer = cbuf_count ? 16u + cbuf_count * 16u : 0u;
+-   const uint32_t param_len = root_table_size + cbuf_trailer;
+-   uint32_t output_idx = bda_count - 1;
+-   for (uint32_t i = 0; i < bda_count; i++)
+-      if (bda[i] == output_va)
+-         output_idx = i;
+-   const uint32_t output_off = bda_off[output_idx];
+-   const uint32_t output_len = bda_size[output_idx];
+-   const uint32_t total = PP_HDR + code_len + param_len + data_len;
+-   uint8_t *job = calloc(1, total);
+-   if (!job)
+-      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+-   put32(job + 0, 0x424f4a50u); put32(job + 4, 4); put32(job + 8, total);
+-   put32(job + 12, PP_HDR); put32(job + 48, grid[0]); put32(job + 52, grid[1]);
+-   put32(job + 56, grid[2]); put32(job + 60, block[0]); put32(job + 64, block[1]);
+-   put32(job + 68, block[2]);
+-   put32(job + 72, (uint32_t)QMD_GET(qmd, NVC0C0_QMDV02_01_REGISTER_COUNT));
+-   put32(job + 76, code_len); put32(job + 80, data_len); put32(job + 84, data_len);
+-   put32(job + 88, output_off); put32(job + 92, output_len); put32(job + 96, param_len);
+-   put32(job + 100, 1000); put32(job + 104, 0); put32(job + 108, 1);
+-   memcpy(job + PP_HDR, code, code_len);
+-   memcpy(job + PP_HDR + code_len, root, root_table_size);
+-   if (cbuf_trailer)
+-      memset(job + PP_HDR + code_len + root_table_size, 0, cbuf_trailer);
+-   /* PascalPost v4 maps the initial data window at 0x01000000.  Relocate
+-    * every discovered BDA to its page-aligned slice and preserve each
+-    * application's initial buffer contents. */
+-   uint8_t *param = job + PP_HDR + code_len;
+-   uint8_t *data = param + param_len;
+-   for (uint32_t si = 0; si < set_count; si++) {
+-      const uint8_t *src = nvkmd_xnu_dev_translate(dev, set_va[si], set_size[si]);
+-      if (!src)
+-         return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
+-                          "nvkmd/xnu: descriptor set disappeared during lowering");
+-      memcpy(data + set_off[si], src, set_size[si]);
+-      for (uint32_t off = 0; off + sizeof(uint64_t) <= set_size[si]; off += 16) {
+-         uint64_t va = 0;
+-         memcpy(&va, data + set_off[si] + off, sizeof(va));
+-         for (uint32_t i = 0; i < bda_count; i++) {
+-            if (va != bda[i])
+-               continue;
+-            const uint64_t relocated = 0x01000000ull + bda_off[i];
+-            memcpy(data + set_off[si] + off, &relocated, sizeof(relocated));
+-            break;
+-         }
+-      }
+-      if (dev->trace) {
+-         fprintf(dev->trace, "     set%u words:", si);
+-         for (uint32_t off = 0; off < MIN2(set_size[si], 0x40u); off += 8) {
+-            uint64_t word = 0;
+-            memcpy(&word, data + set_off[si] + off, sizeof(word));
+-            fprintf(dev->trace, " %" PRIx64, word);
+-         }
+-         fprintf(dev->trace, "\n");
++   for (uint32_t i = 0; i < L->count; i++) {
++      if (L->r[i].is_set && L->r[i].is_buffer) {
++         result = vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                            "nvkmd/xnu: a binding is used both as descriptor "
++                            "set and as buffer");
++         goto out_free_L;
+       }
+    }
+-   for (uint32_t si = 0; si < NVK_MAX_SETS; si++) {
+-      uint64_t va = 0;
+-      memcpy(&va, param + root_sets_offset + si * 16, sizeof(va));
+-      for (uint32_t j = 0; j < set_count; j++) {
+-         if (va != set_va[j])
++
++   /* ---- data window layout: page 0 empty, sets, then buffers ------------ */
++   uint64_t data_len = 0x1000;
++   for (int pass = 0; pass < 2; pass++) {
++      for (uint32_t i = 0; i < L->count; i++) {
++         struct pp_region *r = &L->r[i];
++         if (r->is_set != (pass == 0))
+             continue;
+-         const uint64_t relocated = 0x01000000ull + set_off[j];
+-         memcpy(param + root_sets_offset + si * 16, &relocated, sizeof(relocated));
+-         if (dev->trace)
+-            fprintf(dev->trace, "     relocate root set%u -> 0x%" PRIx64 "\n", si, relocated);
+-         break;
+-      }
+-   }
+-   for (uint32_t ci = 0; ci < cbuf_count; ci++) {
+-      for (uint32_t si = 0; si < set_count; si++) {
+-         if (cbuf_va[ci] == set_va[si])
+-            cbuf_reloc[ci] = 0x01000000ull + set_off[si];
+-      }
+-      for (uint32_t bi = 0; bi < bda_count; bi++) {
+-         if (cbuf_va[ci] == bda[bi])
+-            cbuf_reloc[ci] = 0x01000000ull + bda_off[bi];
+-      }
+-      if (!cbuf_reloc[ci]) {
+-         if (dev->trace)
+-            fprintf(dev->trace, "  !! cbuf%u has no bounded relocation va=0x%" PRIx64 "\n",
+-                    cbuf_index[ci], cbuf_va[ci]);
+-         free(job);
+-         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
++         r->win = (uint32_t)(((r->hi - r->lo) + 0xfff) & ~0xfffull);
++         r->off = (uint32_t)data_len;
++         data_len += r->win;
++         if (data_len > PP_DATA_MAX) {
++            result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                               "nvkmd/xnu: dispatch needs more than %u MiB of "
++                               "buffer window", PP_DATA_MAX >> 20);
++            goto out_free_L;
++         }
+       }
+    }
+-   if (cbuf_count) {
+-      uint8_t *trailer = param + root_table_size;
+-      put32(trailer + 0, 0x46554243u); /* CBUF trailer, little-endian */
+-      put32(trailer + 4, cbuf_count);
+-      for (uint32_t ci = 0; ci < cbuf_count; ci++) {
+-         put32(trailer + 16 + ci * 16 + 0, cbuf_index[ci]);
+-         put32(trailer + 16 + ci * 16 + 4, cbuf_size[ci]);
+-         memcpy(trailer + 16 + ci * 16 + 8, &cbuf_reloc[ci], sizeof(uint64_t));
+-      }
++   uint32_t out_off = (uint32_t)data_len, out_len = 0;
++   for (uint32_t i = 0; i < L->count; i++)
++      if (L->r[i].is_buffer)
++         out_off = MIN2(out_off, L->r[i].off);
++   if (out_off < data_len)
++      out_len = (uint32_t)data_len - out_off;
++   else
++      out_off = 0;
++
++   /* ---- build the signed v4 job --------------------------------------- */
++   const uint32_t total = PP_HDR + code_len + param_len + (uint32_t)data_len;
++   uint8_t *job = calloc(1, total);
++   if (!job) {
++      result = vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto out_free_L;
+    }
+-   for (uint32_t off = root_push_offset;
+-        off + sizeof(uint64_t) <= root_push_offset + NVK_MAX_PUSH_SIZE;
+-        off += sizeof(uint64_t)) {
+-      uint64_t va = 0;
+-      memcpy(&va, param + off, sizeof(va));
+-      for (uint32_t i = 0; i < bda_count; i++) {
+-         if (va != bda[i])
+-            continue;
+-         const uint64_t relocated = 0x01000000ull + bda_off[i];
+-         memcpy(param + off, &relocated, sizeof(relocated));
+-         break;
+-      }
++   const char *tmo_env = getenv("NVK_XNU_TIMEOUT_MS");
++   uint32_t tmo = tmo_env ? (uint32_t)strtoul(tmo_env, NULL, 10) : 5000;
++   if (tmo < 1 || tmo > 10000)
++      tmo = 5000;
++   put32(job + 0, 0x424f4a50u); put32(job + 4, 4); put32(job + 8, total);
++   put32(job + 12, PP_HDR);
++   put32(job + 48, grid[0]); put32(job + 52, grid[1]); put32(job + 56, grid[2]);
++   put32(job + 60, block[0]); put32(job + 64, block[1]); put32(job + 68, block[2]);
++   put32(job + 72, regs); put32(job + 76, code_len);
++   put32(job + 80, (uint32_t)data_len); put32(job + 84, (uint32_t)data_len);
++   put32(job + 88, out_off); put32(job + 92, out_len); put32(job + 96, param_len);
++   put32(job + 100, tmo); put32(job + 104, 0);
++   if (dev->qmd_ext) {
++      put32(job + 108, 3);
++      put32(job + 112, smem); put32(job + 116, bars);
++      put32(job + 120, slm); put32(job + 124, crs);
++   } else {
++      put32(job + 108, 1);
+    }
+-   for (uint32_t i = 0; i < bda_count; i++) {
+-      uint8_t *src = nvkmd_xnu_dev_translate(dev, bda[i], bda_size[i]);
+-      if (!src)
+-         return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
+-                          "nvkmd/xnu: BDA binding disappeared during lowering");
+-      memcpy(data + bda_off[i], src, bda_size[i]);
++   uint8_t *jcode = job + PP_HDR;
++   uint8_t *param = jcode + code_len;
++   uint8_t *data = param + param_len;
++   memcpy(jcode, code, code_len);
++   memcpy(param, root, root_size);
++   /* Relocate the root table: client push constants, set addresses and
++    * dynamic buffers.  Other root fields (cs.base_group/group_count, the
++    * dynamic-buffer start table) are not addresses and stay untouched. */
++   reloc_words(L, param + push_off, NVK_MAX_PUSH_SIZE);
++   for (uint32_t si = 0; si < NVK_MAX_SETS; si++)
++      reloc_words(L, param + sets_off + si * 16, 8);
++   for (uint32_t di = 0; di < NVK_MAX_DYNAMIC_BUFFERS; di++)
++      reloc_words(L, param + dyn_off + di * 16, 8);
++   for (uint32_t i = 0; i < L->count; i++) {
++      const struct pp_region *r = &L->r[i];
++      memcpy(data + r->off, r->bind_host + (r->lo - r->bind_va), r->hi - r->lo);
++      if (r->is_set)
++         reloc_words(L, data + r->off, (uint32_t)(r->hi - r->lo));
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX sha; CC_SHA256_Init(&sha); CC_SHA256_Update(&sha, job, PP_HDR);
+    CC_SHA256_Update(&sha, job + PP_HDR, code_len + param_len);
+    CC_SHA256_Final(digest, &sha);
+    memcpy(job + 16, digest, sizeof(digest));
+-   uint8_t *output = NULL;
++
+    if (dev->trace) {
+-      fprintf(dev->trace, "  >> auto-lower qmd=0x%" PRIx64 " root=0x%" PRIx64
+-              " bda=0x%" PRIx64 " code=0x%" PRIx64 "/%u\n",
+-              qmd_va, root_va, bda[output_idx], code_va, code_len);
+-      fprintf(dev->trace, "  >> auto-lower BDA count=%u output-index=%u data=%u\n",
+-              bda_count, output_idx, data_len);
+-      fprintf(dev->trace, "  >> descriptor-set count=%u root-sets=0x%x root-dyn=0x%x\n",
+-              set_count, root_sets_offset, root_dyn_offset);
+-      for (uint32_t i = 0; i < set_count; i++)
+-         fprintf(dev->trace, "     set%u=0x%" PRIx64 " off=0x%x size=0x%x\n",
+-                 i, set_va[i], set_off[i], set_size[i]);
+-      for (uint32_t i = 0; i < bda_count; i++)
+-         fprintf(dev->trace, "     bda%u=0x%" PRIx64 " off=0x%x size=0x%x\n",
+-                 i, bda[i], bda_off[i], bda_size[i]);
++      fprintf(dev->trace, "  >> dispatch %" PRIu64 ": qmd=0x%" PRIx64 " code=0x%" PRIx64
++              "/%u grid=%ux%ux%u block=%ux%ux%u regs=%u smem=%u bars=%u slm=%u crs=%u"
++              " flags=%u\n", dev->dispatch_seq, qmd_va, code_va, code_len,
++              grid[0], grid[1], grid[2], block[0], block[1], block[2], regs,
++              smem, bars, slm, crs, dev->qmd_ext ? 3u : 1u);
++      for (uint32_t i = 0; i < L->count; i++)
++         fprintf(dev->trace, "     %s bind=0x%" PRIx64 " va=[0x%" PRIx64 ",0x%" PRIx64
++                 ") -> 0x%" PRIx64 " win=0x%x\n", L->r[i].is_set ? "set" : "buf",
++                 L->r[i].bind_va, L->r[i].lo, L->r[i].hi,
++                 PP_DATA_VA + L->r[i].off, L->r[i].win);
++      fprintf(dev->trace, "     data=0x%" PRIx64 " out=[0x%x,+0x%x) total=%u\n",
++              data_len, out_off, out_len, total);
+       fflush(dev->trace);
+    }
+-   VkResult result = submit_job_bytes(dev, log_obj, job, total, &output, output_len);
++   if (dev->dump_dir)
++      (void)dump_job(dev, job, total);
++
++   if (!dev->session_open) {
++      /* Mock / offline: lowering validated and dumped, nothing executed. */
++      free(job);
++      goto out_free_L;
++   }
++
++   uint8_t *output = NULL;
++   result = submit_job_bytes(dev, log_obj, job, total, &output, out_len);
++   free(job);
+    if (result == VK_SUCCESS && output) {
+-      uint8_t *user_mem = nvkmd_xnu_dev_translate(dev, bda[output_idx], output_len);
+-      if (!user_mem) {
+-         free(output);
+-         free(job);
+-         return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
+-                          "nvkmd/xnu: output BDA binding disappeared after submit");
++      for (uint32_t i = 0; i < L->count; i++) {
++         const struct pp_region *r = &L->r[i];
++         if (!r->is_buffer)
++            continue;
++         memcpy(r->bind_host + (r->lo - r->bind_va), output + (r->off - out_off),
++                r->hi - r->lo);
+       }
+-      memcpy(user_mem, output, output_len);
+-      free(output);
+    }
+-   free(job);
++   free(output);
++out_free_L:
++   free(L);
+    return result;
+ }
+-- 
+2.39.5 (Apple Git-154)
+

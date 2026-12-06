@@ -1,0 +1,68 @@
+From eb802beb6b204f85beaacbf96f485799bc3fe854 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 2 Nov 2026 22:51:33 +0800
+Subject: [PATCH 09/24] nvkmd/xnu: sync PascalGPU ABI v6
+
+---
+ src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h | 31 +++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+index 4d4adbc..612ddee 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+@@ -29,7 +29,7 @@
+ #define PG_STATIC_ASSERT(c, m) _Static_assert(c, m)
+ #endif
+ 
+-#define PASCALGPU_ABI_VERSION 5u   /* v2: PEEK, v3: ACPI_ROM, v4: W1, v5: W2 */
++#define PASCALGPU_ABI_VERSION 6u   /* v2: PEEK, v3: ACPI_ROM, v4: W1, v5: W2, v6: W3 */
+ #define PASCALGPU_SERVICE_CLASS "org_hybridgpu_PascalGPU"
+ 
+ enum pg_selector {
+@@ -50,6 +50,7 @@ enum pg_selector {
+    PG_SEL_ACPI_ROM       = 14, /* v3: VBIOS bytes via ACPI _ROM (no GPU access) */
+    PG_SEL_W1             = 15, /* v4: devinit via VBIOS PMU app (WRITES the GPU) */
+    PG_SEL_W2             = 16, /* v5: BAR1 aperture bring-up (WRITES the GPU) */
++   PG_SEL_W3             = 17, /* v6: ACR bootstrap via SEC2 (WRITES the GPU) */
+    PG_SEL_COUNT
+ };
+ 
+@@ -217,6 +218,34 @@ PG_STATIC_ASSERT(sizeof(struct pg_sync_wait_in) == 16 + PG_MAX_SYNCS * 16,
+ #define PG_W2_EXECUTE 1u
+ #define PG_W2_MAGIC   0x57324445u   /* "W2DE" */
+ #define PG_W2_JOURNAL 32
++
++/* ---- W3 (v6): ACR bootstrap ------------------------------------------------
++ * scalar in[0] = PG_W3_DRY_RUN / PG_W3_EXECUTE, in[1] = PG_W3_MAGIC
++ * struct out = struct pg_w3_result
++ * Refuses unless a dry run succeeded earlier in this boot and W3 has not
++ * executed yet.  The engine itself refuses if devinit/BAR1 are not done. */
++#define PG_W3_DRY_RUN 0u
++#define PG_W3_EXECUTE 1u
++#define PG_W3_MAGIC   0x57334445u   /* "W3DE" */
++#define PG_W3_JOURNAL 32
++struct pg_w3_result {
++   int32_t  status;            /* enum w3_status (pascal_w3.h); <0 = kext refusal */
++   int32_t  step;
++   uint32_t writes;
++   uint32_t pmc_enable_before, pmc_enable_after;
++   uint32_t sec2_hwcfg;
++   uint32_t bl_boot_addr;
++   uint32_t ucode_pa, ucode_size;
++   uint32_t wpr_start, wpr_end, sec2_inst;
++   uint32_t mbox0, mbox1, cpuctl;
++   uint32_t boot_ms;
++   uint32_t wpr_reg;           /* 0x100cd4 after ACR configures WPR */
++   uint32_t wpr_status_fecs;   /* WPR header status (COPY=1, VALIDATION_DONE=4) */
++   uint32_t wpr_status_gpccs;
++   uint32_t journal_n;
++   uint32_t journal[PG_W3_JOURNAL][2];
++};
++PG_STATIC_ASSERT(sizeof(struct pg_w3_result) == 336, "pg_w3_result layout");
+ struct pg_w2_result {
+    int32_t  status;            /* enum w2_status (pascal_w2.h); <0 = kext refusal */
+    int32_t  step;
+-- 
+2.39.5 (Apple Git-154)
+

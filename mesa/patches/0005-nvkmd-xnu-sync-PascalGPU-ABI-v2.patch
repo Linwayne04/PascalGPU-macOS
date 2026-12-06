@@ -1,0 +1,46 @@
+From 8b085957ae8ecdbe20e901a9135335a5bede4c17 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 2 Nov 2026 04:20:21 +0800
+Subject: [PATCH 05/24] nvkmd/xnu: sync PascalGPU ABI v2
+
+---
+ src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+index 189c7b4..1b811d1 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+@@ -29,7 +29,7 @@
+ #define PG_STATIC_ASSERT(c, m) _Static_assert(c, m)
+ #endif
+ 
+-#define PASCALGPU_ABI_VERSION 1u
++#define PASCALGPU_ABI_VERSION 2u   /* v2: PG_SEL_PEEK */
+ #define PASCALGPU_SERVICE_CLASS "org_hybridgpu_PascalGPU"
+ 
+ enum pg_selector {
+@@ -46,6 +46,7 @@ enum pg_selector {
+    PG_SEL_SYNC_QUERY     = 10, /* current value */
+    PG_SEL_SYNC_WAIT      = 11, /* CPU wait (all/any) */
+    PG_SEL_GPU_TIMESTAMP  = 12, /* PTIMER */
++   PG_SEL_PEEK           = 13, /* v2: read-only BAR0 dwords (allowlisted) */
+    PG_SEL_COUNT
+ };
+ 
+@@ -177,4 +178,12 @@ PG_STATIC_ASSERT(sizeof(struct pg_sync_wait_in) == 16 + PG_MAX_SYNCS * 16,
+ 
+ /* GPU_TIMESTAMP: scalar out[0] = PTIMER ns */
+ 
++/* ---- PEEK (v2, development aid) ------------------------------------------
++ * scalar in[0] = BAR0 offset (dword aligned), in[1] = dword count (1..PG_PEEK_MAX)
++ * struct out   = uint32_t[count]
++ * Every dword must pass the kext's read-only allowlist (pascal_regs.h
++ * pr_peek_allowed); otherwise kIOReturnNotPermitted and nothing is read.
++ * Requires an administrator client. */
++#define PG_PEEK_MAX 256
++
+ #endif /* PASCALGPU_ABI_H */
+-- 
+2.39.5 (Apple Git-154)
+

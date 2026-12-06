@@ -1,0 +1,278 @@
+From ae49e3060daf0f2d2ea541c02012cbe68f5defbd Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Sat, 5 Dec 2026 04:18:44 +0800
+Subject: [PATCH 12/24] nvk: preserve descriptor cbuf bindings in PascalPost
+ jobs
+
+---
+ .../vulkan/nvkmd/xnu/nvkmd_xnu_submit.c       | 208 ++++++++++++++++--
+ 1 file changed, 191 insertions(+), 17 deletions(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+index cc75f10..a470cd8 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+@@ -55,6 +55,26 @@ bound_bytes(struct nvkmd_xnu_dev *dev, uint64_t va)
+    return 0;
+ }
+ 
++static VkResult
++add_bound_bda(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
++              uint64_t *bda, uint32_t *bda_size, uint32_t *bda_count,
++              uint64_t va)
++{
++   if (!va || !bound_bytes(dev, va))
++      return VK_SUCCESS;
++   for (uint32_t i = 0; i < *bda_count; i++)
++      if (bda[i] == va)
++         return VK_SUCCESS;
++   if (*bda_count == 32)
++      return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
++   bda[*bda_count] = va;
++   bda_size[*bda_count] = bound_bytes(dev, va) & ~0xfffu;
++   if (!bda_size[*bda_count])
++      bda_size[*bda_count] = 0x1000;
++   (*bda_count)++;
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ submit_job_bytes(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+                  const uint8_t *job, size_t job_len,
+@@ -270,25 +290,73 @@ nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+     * slice and is relocated in the copied root table. */
+    uint64_t bda[32] = {};
+    uint32_t bda_size[32] = {}, bda_off[32] = {}, bda_count = 0;
++   uint64_t output_va = 0;
++   uint64_t set_va[32] = {};
++   uint32_t set_size[32] = {}, set_off[32] = {}, set_count = 0;
++   uint32_t cbuf_index[15] = {}, cbuf_size[15] = {}, cbuf_count = 0;
++   uint64_t cbuf_va[15] = {}, cbuf_reloc[15] = {};
++   const uint32_t root_sets_offset = offsetof(struct nvk_root_descriptor_table, sets);
++   const uint32_t root_dyn_offset = offsetof(struct nvk_root_descriptor_table, dynamic_buffers);
++
++   /* A Pascal NVK descriptor set is a VM-backed array of 16-byte buffer
++    * descriptors.  Preserve the set itself in the bounded v4 data window;
++    * do not reduce descriptors to a shader-name or fixed-BDA special case. */
++   for (uint32_t si = 0; si < NVK_MAX_SETS; si++) {
++      uint64_t va = 0; uint32_t size = 0;
++      memcpy(&va, root + root_sets_offset + si * 16, sizeof(va));
++      memcpy(&size, root + root_sets_offset + si * 16 + 8, sizeof(size));
++      if (!va || !size || !bound_bytes(dev, va))
++         continue;
++      uint32_t copy_size = MIN2(size, 0x10000u);
++      if (dev->trace)
++         fprintf(dev->trace, "  >> root set%u va=0x%" PRIx64 " size=0x%x bound=0x%x\n",
++                 si, va, size, bound_bytes(dev, va));
++      if (set_count == ARRAY_SIZE(set_va) || !nvkmd_xnu_dev_translate(dev, va, copy_size)) {
++         if (dev->trace)
++            fprintf(dev->trace, "  !! descriptor set not fully VM-bound va=0x%" PRIx64 " len=0x%x\n",
++                    va, copy_size);
++         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
++      }
++      set_va[set_count] = va;
++      set_size[set_count] = copy_size;
++      set_count++;
++   }
++
+    for (uint32_t off = root_push_offset;
+         off + sizeof(uint64_t) <= root_push_offset + NVK_MAX_PUSH_SIZE;
+         off += sizeof(uint64_t)) {
+       uint64_t va = 0;
+       memcpy(&va, root + off, sizeof(va));
+-      if (!va || !bound_bytes(dev, va))
+-         continue;
+-      bool duplicate = false;
+-      for (uint32_t i = 0; i < bda_count; i++)
+-         duplicate |= bda[i] == va;
+-      if (duplicate)
+-         continue;
+-      if (bda_count == ARRAY_SIZE(bda))
++      if (va && bound_bytes(dev, va))
++         output_va = va;
++      VkResult ar = add_bound_bda(dev, log_obj, bda, bda_size, &bda_count, va);
++      if (ar != VK_SUCCESS)
++         return ar;
++   }
++   for (uint32_t di = 0; di < NVK_MAX_DYNAMIC_BUFFERS; di++) {
++      uint64_t va = 0;
++      memcpy(&va, root + root_dyn_offset + di * 16, sizeof(va));
++      VkResult ar = add_bound_bda(dev, log_obj, bda, bda_size, &bda_count, va);
++      if (ar != VK_SUCCESS)
++         return ar;
++   }
++   for (uint32_t si = 0; si < set_count; si++) {
++      const uint8_t *set = nvkmd_xnu_dev_translate(dev, set_va[si], set_size[si]);
++      if (!set) {
++         if (dev->trace)
++            fprintf(dev->trace, "  !! descriptor set disappeared va=0x%" PRIx64 " len=0x%x\n",
++                    set_va[si], set_size[si]);
+          return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
+-      bda[bda_count] = va;
+-      bda_size[bda_count] = bound_bytes(dev, va) & ~0xfffu;
+-      if (!bda_size[bda_count])
+-         bda_size[bda_count] = 0x1000;
+-      bda_count++;
++      }
++      for (uint32_t off = 0; off + sizeof(uint64_t) <= set_size[si]; off += 16) {
++         uint64_t va = 0;
++         memcpy(&va, set + off, sizeof(va));
++         if (va && bound_bytes(dev, va))
++            output_va = va;
++         VkResult ar = add_bound_bda(dev, log_obj, bda, bda_size, &bda_count, va);
++         if (ar != VK_SUCCESS)
++            return ar;
++      }
+    }
+    if (dev->trace) {
+       fprintf(dev->trace, "  >> root words:");
+@@ -304,7 +372,35 @@ nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+                        "nvkmd/xnu: automatic lowering needs one bound BDA buffer");
+    }
+ 
+-   uint32_t data_len = 0;
++   /* PascalPost's original v4 header describes one root cbuf.  Preserve the
++    * additional live QMD cbuf bindings in a small, signed trailer appended to
++    * the root table; the KMD consumes this trailer when it builds QMD. */
++   for (uint32_t ci = 1; ci < 16; ci++) {
++      uint64_t va = QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_ADDR_LOWER(ci)) |
++         (QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_ADDR_UPPER(ci)) << 32);
++      uint64_t valid = QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_VALID(ci));
++      if (!valid)
++         continue;
++      uint64_t size64 = QMD_GET(qmd, NVC0C0_QMDV02_01_CONSTANT_BUFFER_SIZE_SHIFTED4(ci)) << 4;
++      if (cbuf_count == ARRAY_SIZE(cbuf_index) || !va || size64 > 0x10000u)
++         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
++      cbuf_index[cbuf_count] = ci;
++      cbuf_va[cbuf_count] = va;
++      cbuf_size[cbuf_count] = (uint32_t)size64;
++      cbuf_count++;
++   }
++
++   /* Keep the first data page unused.  PascalPost maps the v4 window at
++    * 0x01000000; leaving page zero empty also catches accidental null-like
++    * descriptor accesses instead of aliasing them with a valid BO. */
++   uint32_t data_len = 0x1000;
++   for (uint32_t i = 0; i < set_count; i++) {
++      set_off[i] = data_len;
++      if (data_len > 0x4000000 - set_size[i])
++         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
++      data_len += set_size[i];
++   }
++   data_len = (data_len + 0xfffu) & ~0xfffu;
+    for (uint32_t i = 0; i < bda_count; i++) {
+       bda_off[i] = data_len;
+       if (bda_size[i] > 0x10000 || data_len > 0x4000000 - bda_size[i])
+@@ -312,8 +408,12 @@ nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+                           "nvkmd/xnu: BDA data window exceeds PascalPost bounds");
+       data_len += bda_size[i];
+    }
+-   const uint32_t param_len = root_table_size;
+-   const uint32_t output_idx = bda_count - 1;
++   const uint32_t cbuf_trailer = cbuf_count ? 16u + cbuf_count * 16u : 0u;
++   const uint32_t param_len = root_table_size + cbuf_trailer;
++   uint32_t output_idx = bda_count - 1;
++   for (uint32_t i = 0; i < bda_count; i++)
++      if (bda[i] == output_va)
++         output_idx = i;
+    const uint32_t output_off = bda_off[output_idx];
+    const uint32_t output_len = bda_size[output_idx];
+    const uint32_t total = PP_HDR + code_len + param_len + data_len;
+@@ -329,12 +429,81 @@ nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+    put32(job + 88, output_off); put32(job + 92, output_len); put32(job + 96, param_len);
+    put32(job + 100, 1000); put32(job + 104, 0); put32(job + 108, 1);
+    memcpy(job + PP_HDR, code, code_len);
+-   memcpy(job + PP_HDR + code_len, root, param_len);
++   memcpy(job + PP_HDR + code_len, root, root_table_size);
++   if (cbuf_trailer)
++      memset(job + PP_HDR + code_len + root_table_size, 0, cbuf_trailer);
+    /* PascalPost v4 maps the initial data window at 0x01000000.  Relocate
+     * every discovered BDA to its page-aligned slice and preserve each
+     * application's initial buffer contents. */
+    uint8_t *param = job + PP_HDR + code_len;
+    uint8_t *data = param + param_len;
++   for (uint32_t si = 0; si < set_count; si++) {
++      const uint8_t *src = nvkmd_xnu_dev_translate(dev, set_va[si], set_size[si]);
++      if (!src)
++         return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                          "nvkmd/xnu: descriptor set disappeared during lowering");
++      memcpy(data + set_off[si], src, set_size[si]);
++      for (uint32_t off = 0; off + sizeof(uint64_t) <= set_size[si]; off += 16) {
++         uint64_t va = 0;
++         memcpy(&va, data + set_off[si] + off, sizeof(va));
++         for (uint32_t i = 0; i < bda_count; i++) {
++            if (va != bda[i])
++               continue;
++            const uint64_t relocated = 0x01000000ull + bda_off[i];
++            memcpy(data + set_off[si] + off, &relocated, sizeof(relocated));
++            break;
++         }
++      }
++      if (dev->trace) {
++         fprintf(dev->trace, "     set%u words:", si);
++         for (uint32_t off = 0; off < MIN2(set_size[si], 0x40u); off += 8) {
++            uint64_t word = 0;
++            memcpy(&word, data + set_off[si] + off, sizeof(word));
++            fprintf(dev->trace, " %" PRIx64, word);
++         }
++         fprintf(dev->trace, "\n");
++      }
++   }
++   for (uint32_t si = 0; si < NVK_MAX_SETS; si++) {
++      uint64_t va = 0;
++      memcpy(&va, param + root_sets_offset + si * 16, sizeof(va));
++      for (uint32_t j = 0; j < set_count; j++) {
++         if (va != set_va[j])
++            continue;
++         const uint64_t relocated = 0x01000000ull + set_off[j];
++         memcpy(param + root_sets_offset + si * 16, &relocated, sizeof(relocated));
++         if (dev->trace)
++            fprintf(dev->trace, "     relocate root set%u -> 0x%" PRIx64 "\n", si, relocated);
++         break;
++      }
++   }
++   for (uint32_t ci = 0; ci < cbuf_count; ci++) {
++      for (uint32_t si = 0; si < set_count; si++) {
++         if (cbuf_va[ci] == set_va[si])
++            cbuf_reloc[ci] = 0x01000000ull + set_off[si];
++      }
++      for (uint32_t bi = 0; bi < bda_count; bi++) {
++         if (cbuf_va[ci] == bda[bi])
++            cbuf_reloc[ci] = 0x01000000ull + bda_off[bi];
++      }
++      if (!cbuf_reloc[ci]) {
++         if (dev->trace)
++            fprintf(dev->trace, "  !! cbuf%u has no bounded relocation va=0x%" PRIx64 "\n",
++                    cbuf_index[ci], cbuf_va[ci]);
++         free(job);
++         return vk_error(log_obj, VK_ERROR_VALIDATION_FAILED_EXT);
++      }
++   }
++   if (cbuf_count) {
++      uint8_t *trailer = param + root_table_size;
++      put32(trailer + 0, 0x46554243u); /* CBUF trailer, little-endian */
++      put32(trailer + 4, cbuf_count);
++      for (uint32_t ci = 0; ci < cbuf_count; ci++) {
++         put32(trailer + 16 + ci * 16 + 0, cbuf_index[ci]);
++         put32(trailer + 16 + ci * 16 + 4, cbuf_size[ci]);
++         memcpy(trailer + 16 + ci * 16 + 8, &cbuf_reloc[ci], sizeof(uint64_t));
++      }
++   }
+    for (uint32_t off = root_push_offset;
+         off + sizeof(uint64_t) <= root_push_offset + NVK_MAX_PUSH_SIZE;
+         off += sizeof(uint64_t)) {
+@@ -367,6 +536,11 @@ nvkmd_xnu_submit_push(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+               qmd_va, root_va, bda[output_idx], code_va, code_len);
+       fprintf(dev->trace, "  >> auto-lower BDA count=%u output-index=%u data=%u\n",
+               bda_count, output_idx, data_len);
++      fprintf(dev->trace, "  >> descriptor-set count=%u root-sets=0x%x root-dyn=0x%x\n",
++              set_count, root_sets_offset, root_dyn_offset);
++      for (uint32_t i = 0; i < set_count; i++)
++         fprintf(dev->trace, "     set%u=0x%" PRIx64 " off=0x%x size=0x%x\n",
++                 i, set_va[i], set_off[i], set_size[i]);
+       for (uint32_t i = 0; i < bda_count; i++)
+          fprintf(dev->trace, "     bda%u=0x%" PRIx64 " off=0x%x size=0x%x\n",
+                  i, bda[i], bda_off[i], bda_size[i]);
+-- 
+2.39.5 (Apple Git-154)
+

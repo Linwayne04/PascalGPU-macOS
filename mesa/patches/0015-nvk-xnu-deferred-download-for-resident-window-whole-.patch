@@ -1,0 +1,340 @@
+From 100c090109104ca0ae3a2b826884b9cbb40b984a Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Sat, 5 Dec 2026 23:15:19 +0800
+Subject: [PATCH 15/24] nvk/xnu: deferred download for resident window,
+ whole-binding residency, fix reloc on adjacent bindings
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h      | 17 ++--
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c  | 85 ++++++++++++++++++-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c  |  1 +
+ .../vulkan/nvkmd/xnu/nvkmd_xnu_submit.c       | 81 ++++++++++++------
+ 4 files changed, 153 insertions(+), 31 deletions(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+index 1623ee6..a2a2933 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+@@ -79,9 +79,11 @@ struct nvkmd_xnu_binding {
+    uint64_t mem_offset_B;
+ };
+ 
+-/* A resident PascalPost data-window allocation.  The key deliberately
+- * includes the binding and the exact lowered range: a descriptor can expose
+- * a different slice of the same binding in a later dispatch. */
++/* A resident PascalPost data-window allocation.  Bindings up to
++ * PP_WHOLE_MAX are kept whole (key = binding range), so different slices of
++ * one binding never alias two window copies and downloads can be deferred.
++ * Larger bindings are keyed by the exact lowered range and are downloaded
++ * after every dispatch that uses them. */
+ struct nvkmd_xnu_resident {
+    uint64_t bind_va, lo, hi;
+    uint8_t *bind_host;
+@@ -89,6 +91,7 @@ struct nvkmd_xnu_resident {
+    uint32_t off, win;
+    bool valid;
+    bool gpu_dirty;
++   bool whole;
+ };
+ 
+ struct nvkmd_xnu_dev {
+@@ -128,6 +131,10 @@ struct nvkmd_xnu_dev {
+    uint32_t resident_next;
+    struct nvkmd_xnu_resident *resident_allocs;
+    uint32_t resident_count, resident_cap;
++   /* Per-push download plan from walk_push's pre-scan: dl_flags[k] says
++    * whether the k-th dispatch must bring GPU-written data back. */
++   bool *dl_flags;
++   uint32_t dl_count, dl_next;
+ };
+ 
+ NVKMD_DECL_SUBCLASS(dev, xnu);
+@@ -148,11 +155,9 @@ VkResult nvkmd_xnu_submit_signed_job(struct nvkmd_xnu_dev *dev,
+  * after a successful run.  Unsupported shapes fail closed. */
+ VkResult nvkmd_xnu_dispatch(struct nvkmd_xnu_dev *dev,
+                             struct vk_object_base *log_obj,
+-                            uint64_t qmd_va);
++                            uint64_t qmd_va, bool download);
+ 
+ /* The push walker calls these at host-observation boundaries. */
+-VkResult nvkmd_xnu_resident_flush(struct nvkmd_xnu_dev *dev,
+-                                  struct vk_object_base *log_obj);
+ void nvkmd_xnu_resident_host_changed(struct nvkmd_xnu_dev *dev);
+ void nvkmd_xnu_resident_drop(struct nvkmd_xnu_dev *dev);
+ 
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+index a3ca29a..5d057f1 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+@@ -42,6 +42,81 @@ qmd_bits(const uint32_t *q, unsigned lo, unsigned hi)
+    return v;
+ }
+ 
++/* Pre-scan a push for the resident-window download plan.  Events in order:
++ * 'D' = SEND_PCAS_A (dispatch), 'Z' = SEND_PCAS_A whose QMD has a zero grid
++ * (nvkmd_xnu_dispatch returns without submitting, so it cannot carry a
++ * download), 'C' = copy-engine LAUNCH_DMA (host op).  A 'D' must download
++ * unless another 'D' follows before the next 'C' or the end of the push, so
++ * the host never observes stale data. */
++#define CE_LAUNCH_DMA_MTHD 0x0300
++static void
++plan_downloads(struct nvkmd_xnu_dev *dev, const uint32_t *dw, uint32_t ndw)
++{
++   uint32_t cap = 0, n = 0;
++   char *ev = NULL;
++   for (uint32_t i = 0; i < ndw;) {
++      const uint32_t hdr = dw[i];
++      const uint32_t type = hdr >> 29;
++      const uint32_t subc = (hdr >> 13) & 0x7;
++      const uint32_t mthd = (hdr & 0xfff) << 2;
++      uint32_t count;
++      if (type == 0 || type == 2) {
++         count = (hdr >> 18) & 0x3ff;
++         i += 1 + (((hdr >> 16) & 0x3) == 0 ? count : 0);
++         continue;
++      }
++      count = (hdr >> 16) & 0x1fff;
++      const uint32_t nm = type == 4 ? 1 : count;
++      for (uint32_t k = 0; k < nm && (type == 4 || i + 1 + k < ndw); k++) {
++         uint32_t m = mthd;
++         if (type == 1) m += 4 * k;
++         else if (type == 5 && k > 0) m += 4;
++         char e = 0;
++         if (subc == PCAS_SUBC && m == PCAS_A_MTHD) {
++            const uint32_t data = type == 4 ? count : dw[i + 1 + k];
++            const uint32_t *q = nvkmd_xnu_dev_translate(dev, (uint64_t)data << 8, 256);
++            e = (q && QMD_GET(q, NVC0C0_QMDV02_01_CTA_RASTER_WIDTH) &&
++                 QMD_GET(q, NVC0C0_QMDV02_01_CTA_RASTER_HEIGHT) &&
++                 QMD_GET(q, NVC0C0_QMDV02_01_CTA_RASTER_DEPTH)) ? 'D' : 'Z';
++         }
++         else if (subc == CE_SUBC && m == CE_LAUNCH_DMA_MTHD) e = 'C';
++         if (!e)
++            continue;
++         if (n == cap) {
++            cap = cap ? cap * 2 : 64;
++            char *p = realloc(ev, cap);
++            if (!p) { free(ev); ev = NULL; n = 0; goto done; }
++            ev = p;
++         }
++         ev[n++] = e;
++      }
++      i += type == 4 ? 1 : 1 + count;
++   }
++done:
++   free(dev->dl_flags);
++   dev->dl_flags = NULL;
++   dev->dl_count = dev->dl_next = 0;
++   if (!ev)
++      return; /* no plan: every dispatch downloads (safe default) */
++   uint32_t nd = 0;
++   for (uint32_t i = 0; i < n; i++)
++      nd += ev[i] != 'C';
++   dev->dl_flags = calloc(nd ? nd : 1, sizeof(bool));
++   if (dev->dl_flags) {
++      /* One flag per SEND_PCAS_A ('D' and 'Z') in order. */
++      for (uint32_t i = 0, k = 0; i < n; i++) {
++         if (ev[i] == 'C')
++            continue;
++         bool more = false;
++         for (uint32_t j = i + 1; j < n && ev[j] != 'C'; j++)
++            if (ev[j] == 'D') { more = true; break; }
++         dev->dl_flags[k++] = !more;
++      }
++      dev->dl_count = nd;
++   }
++   free(ev);
++}
++
+ static VkResult handle_compute_method(struct nvkmd_xnu_dev *dev,
+                                       struct vk_object_base *log_obj,
+                                       bool run, uint32_t m, uint32_t data);
+@@ -60,6 +135,8 @@ walk_push(struct nvkmd_xnu_dev *dev, struct nvkmd_xnu_ctx *ctx,
+           const uint32_t *dw, uint32_t ndw)
+ {
+    VkResult result = VK_SUCCESS;
++   if (run && dev->resident)
++      plan_downloads(dev, dw, ndw);
+    for (uint32_t i = 0; i < ndw && result == VK_SUCCESS;) {
+       const uint32_t hdr = dw[i];
+       const uint32_t type = hdr >> 29;
+@@ -113,7 +190,13 @@ handle_compute_method(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+    const uint64_t qmd_va = (uint64_t)data << 8;
+    if (dev->trace)
+       trace_compute_launch(dev, qmd_va);
+-   return run ? nvkmd_xnu_dispatch(dev, log_obj, qmd_va) : VK_SUCCESS;
++   if (!run)
++      return VK_SUCCESS;
++   /* Outside a plan (or past its end) a dispatch always downloads. */
++   const bool download = !dev->dl_flags || dev->dl_next >= dev->dl_count ||
++                         dev->dl_flags[dev->dl_next];
++   dev->dl_next++;
++   return nvkmd_xnu_dispatch(dev, log_obj, qmd_va, download);
+ }
+ 
+ static void
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+index e06bde5..e176986 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+@@ -128,6 +128,7 @@ nvkmd_xnu_dev_destroy(struct nvkmd_dev *_dev)
+    }
+ 
+    free(dev->dump_dir);
++   free(dev->dl_flags);
+    nvkmd_xnu_resident_drop(dev);
+    if (dev->trace) {
+       fprintf(dev->trace, "# end: %" PRIu64 " execs, %u live bindings\n",
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+index 2d726e6..dbfa139 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_submit.c
+@@ -199,6 +199,7 @@ nvkmd_xnu_submit_signed_job(struct nvkmd_xnu_dev *dev,
+ #define PP_SCRATCH_SIZE   (64u << 10)
+ #define PP_GUARD_PAGE     (PP_SCRATCH_START + PP_SCRATCH_SIZE)
+ #define PP_ALLOC_START    (PP_GUARD_PAGE + PP_PAGE)
++#define PP_WHOLE_MAX      (8u << 20) /* bindings kept resident as a whole */
+ 
+ struct pp_region {
+    uint64_t bind_va;    /* identity of the VM binding */
+@@ -237,8 +238,10 @@ resident_get(struct nvkmd_xnu_dev *dev, const struct pp_region *r)
+ {
+    for (uint32_t i = 0; i < dev->resident_count; i++) {
+       struct nvkmd_xnu_resident *a = &dev->resident_allocs[i];
+-      if (a->bind_va == r->bind_va && a->lo == r->lo && a->hi == r->hi)
++      if (a->bind_va == r->bind_va && a->lo == r->lo && a->hi == r->hi) {
++         a->bind_host = r->bind_host; /* the binding may have been remapped */
+          return a;
++      }
+    }
+    const uint32_t win = (uint32_t)((r->hi - r->lo + PP_PAGE - 1) & -PP_PAGE);
+    if (dev->resident_next + win + PP_PAGE > PP_DATA_MAX)
+@@ -255,6 +258,7 @@ resident_get(struct nvkmd_xnu_dev *dev, const struct pp_region *r)
+    *a = (struct nvkmd_xnu_resident) {
+       .bind_va = r->bind_va, .lo = r->lo, .hi = r->hi,
+       .bind_host = r->bind_host, .off = dev->resident_next, .win = win,
++      .whole = r->lo == r->bind_va && r->hi == r->bind_end,
+    };
+    a->shadow = calloc(1, win);
+    if (!a->shadow) {
+@@ -274,18 +278,6 @@ resident_any_dirty(const struct nvkmd_xnu_dev *dev)
+    return false;
+ }
+ 
+-VkResult
+-nvkmd_xnu_resident_flush(struct nvkmd_xnu_dev *dev,
+-                         struct vk_object_base *log_obj)
+-{
+-   if (!dev->resident || !resident_any_dirty(dev))
+-      return VK_SUCCESS;
+-   /* Dispatch() owns the job construction; this marker makes the next
+-    * dispatch conservatively re-upload after a host CE boundary. */
+-   (void)log_obj;
+-   return VK_SUCCESS;
+-}
+-
+ struct pp_lower {
+    struct pp_region r[PP_MAX_REGIONS];
+    uint32_t count;
+@@ -350,11 +342,16 @@ add_ref(struct nvkmd_xnu_dev *dev, struct pp_lower *L,
+ static bool
+ reloc(const struct pp_lower *L, uint64_t va, uint64_t *out)
+ {
+-   for (uint32_t i = 0; i < L->count; i++) {
+-      const struct pp_region *r = &L->r[i];
+-      if (va >= r->lo && va <= r->lo + r->win) {
+-         *out = PP_DATA_VA + r->off + (va - r->lo);
+-         return true;
++   /* Strict containment first: bindings can be adjacent in VA, so the
++    * one-past-the-end address of one region is the start of the next. Only
++    * an address no region contains is treated as an end pointer. */
++   for (int pass = 0; pass < 2; pass++) {
++      for (uint32_t i = 0; i < L->count; i++) {
++         const struct pp_region *r = &L->r[i];
++         if (va >= r->lo && (pass ? va <= r->lo + r->win : va < r->lo + r->win)) {
++            *out = PP_DATA_VA + r->off + (va - r->lo);
++            return true;
++         }
+       }
+    }
+    return false;
+@@ -389,7 +386,7 @@ dump_job(struct nvkmd_xnu_dev *dev, const uint8_t *job, uint32_t len)
+ 
+ VkResult
+ nvkmd_xnu_dispatch(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+-                   uint64_t qmd_va)
++                   uint64_t qmd_va, bool download)
+ {
+    dev->dispatch_seq++;
+    const uint32_t *qmd = nvkmd_xnu_dev_translate(dev, qmd_va, 256);
+@@ -552,6 +549,10 @@ nvkmd_xnu_dispatch(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+                goto out_free_L;
+             }
+          } else {
++            if (r->bind_end - r->bind_va <= PP_WHOLE_MAX) {
++               r->lo = r->bind_va;   /* keep small bindings whole */
++               r->hi = r->bind_end;
++            }
+             r->resident = resident_get(dev, r);
+             if (!r->resident) {
+                /* A full cache relayout is the only safe eviction policy. */
+@@ -605,11 +606,30 @@ nvkmd_xnu_dispatch(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+          out_off = MIN2(out_off, L->r[i].off);
+    if (out_off < data_len) {
+       if (dev->resident) {
+-         uint32_t end = out_off;
++         /* Deferred download: results stay in the window until the last
++          * dispatch before a host-visible point (CE op or end of push).
++          * Range-keyed (large) allocations always download at once. */
++         bool defer = !download;
+          for (uint32_t i = 0; i < L->count; i++)
+-            if (L->r[i].is_buffer)
+-               end = MAX2(end, L->r[i].off + L->r[i].win);
+-         out_len = end - out_off;
++            if (L->r[i].is_buffer && !L->r[i].resident->whole)
++               defer = false;
++         if (defer) {
++            out_off = PP_GUARD_PAGE;
++            out_len = 0;
++         } else {
++            uint32_t end = out_off;
++            for (uint32_t i = 0; i < L->count; i++)
++               if (L->r[i].is_buffer)
++                  end = MAX2(end, L->r[i].off + L->r[i].win);
++            for (uint32_t i = 0; i < dev->resident_count; i++) {
++               const struct nvkmd_xnu_resident *a = &dev->resident_allocs[i];
++               if (a->gpu_dirty) {
++                  out_off = MIN2(out_off, a->off);
++                  end = MAX2(end, a->off + a->win);
++               }
++            }
++            out_len = end - out_off;
++         }
+       } else {
+          out_len = (uint32_t)data_len - out_off;
+       }
+@@ -738,7 +758,20 @@ nvkmd_xnu_dispatch(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
+    uint8_t *output = NULL;
+    result = submit_job_bytes(dev, log_obj, job, total, &output, out_len);
+    free(job);
+-   if (result == VK_SUCCESS && output) {
++   if (result == VK_SUCCESS && output && dev->resident) {
++      /* Bring back every GPU-written allocation inside the downloaded span:
++       * this job's buffers and those left dirty by deferred dispatches. */
++      for (uint32_t i = 0; i < dev->resident_count; i++) {
++         struct nvkmd_xnu_resident *a = &dev->resident_allocs[i];
++         if (!a->gpu_dirty || a->off < out_off ||
++             a->off + (a->hi - a->lo) > out_off + out_len)
++            continue;
++         uint8_t *host = a->bind_host + (a->lo - a->bind_va);
++         memcpy(host, output + (a->off - out_off), a->hi - a->lo);
++         memcpy(a->shadow, host, a->hi - a->lo);
++         a->gpu_dirty = false;
++      }
++   } else if (result == VK_SUCCESS && output) {
+       for (uint32_t i = 0; i < L->count; i++) {
+          const struct pp_region *r = &L->r[i];
+          if (!r->is_buffer)
+-- 
+2.39.5 (Apple Git-154)
+

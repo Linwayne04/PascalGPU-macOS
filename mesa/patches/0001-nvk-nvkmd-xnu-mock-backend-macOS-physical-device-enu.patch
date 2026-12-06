@@ -1,0 +1,1453 @@
+From c6fbb1e56a49801e6ca7d4b75d605f90c7afd650 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Sun, 1 Nov 2026 23:27:39 +0800
+Subject: [PATCH 01/24] nvk: nvkmd/xnu mock backend + macOS physical-device
+ enumeration hook
+
+- nvkmd/xnu: host-memory mock (VA heaps, bind table, CPU vk_sync, push trace via vk_push_print)
+- nvk_physical_device: split nvk_create_physical_device_for_nvkmd() out of the DRM path
+- nvk_instance: physical_devices.enumerate on DETECT_OS_APPLE
+- meson: select nvkmd backend by host OS; nouveau winsys only off-Darwin
+---
+ src/nouveau/vulkan/meson.build                |  33 ++-
+ src/nouveau/vulkan/nvk_instance.c             |   4 +
+ src/nouveau/vulkan/nvk_physical_device.c      |  71 ++++++-
+ src/nouveau/vulkan/nvk_physical_device.h      |   5 +
+ src/nouveau/vulkan/nvkmd/nvkmd.c              |  19 ++
+ src/nouveau/vulkan/nvkmd/nvkmd.h              |   7 +
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h      | 163 ++++++++++++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c  | 164 +++++++++++++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c  | 120 +++++++++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c  | 174 +++++++++++++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c | 106 ++++++++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c | 179 ++++++++++++++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c   | 199 ++++++++++++++++++
+ 13 files changed, 1227 insertions(+), 17 deletions(-)
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c
+ create mode 100644 src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c
+
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+index 6e21029..2e20a21 100644
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -67,16 +67,32 @@ nvk_files = files(
+   'nvk_upload_queue.h',
+   'nvk_wsi.c',
+   'nvk_wsi.h',
+-  'nvkmd/nouveau/nvkmd_nouveau.h',
+-  'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_dev.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_mem.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
+-  'nvkmd/nouveau/nvkmd_nouveau_va.c',
+   'nvkmd/nvkmd.c',
+   'nvkmd/nvkmd.h',
+ )
+ 
++# Kernel-mode-driver backend: nouveau DRM on Linux, XNU on macOS.
++if host_machine.system() == 'darwin'
++  nvk_files += files(
++    'nvkmd/xnu/nvkmd_xnu.h',
++    'nvkmd/xnu/nvkmd_xnu_ctx.c',
++    'nvkmd/xnu/nvkmd_xnu_dev.c',
++    'nvkmd/xnu/nvkmd_xnu_mem.c',
++    'nvkmd/xnu/nvkmd_xnu_pdev.c',
++    'nvkmd/xnu/nvkmd_xnu_sync.c',
++    'nvkmd/xnu/nvkmd_xnu_va.c',
++  )
++else
++  nvk_files += files(
++    'nvkmd/nouveau/nvkmd_nouveau.h',
++    'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
++    'nvkmd/nouveau/nvkmd_nouveau_dev.c',
++    'nvkmd/nouveau/nvkmd_nouveau_mem.c',
++    'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
++    'nvkmd/nouveau/nvkmd_nouveau_va.c',
++  )
++endif
++
+ nvkcl_files = files(
+   'cl/nvk_query.cl',
+ )
+@@ -119,7 +135,6 @@ nvk_deps = [
+   idep_nir,
+   idep_mesautil,
+   idep_nouveau_mme,
+-  idep_nouveau_ws,
+   idep_nvidia_headers,
+   idep_vulkan_runtime,
+   idep_vulkan_util,
+@@ -129,6 +144,10 @@ nvk_deps = [
+ 
+ nvk_flags = []
+ 
++if host_machine.system() != 'darwin'
++  nvk_deps += idep_nouveau_ws
++endif
++
+ if with_platform_android
+   nvk_deps += [dep_android, idep_u_gralloc]
+   nvk_flags += '-DVK_USE_PLATFORM_ANDROID_KHR'
+diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
+index 37e7abe..f5e6a6e 100644
+--- a/src/nouveau/vulkan/nvk_instance.c
++++ b/src/nouveau/vulkan/nvk_instance.c
+@@ -162,6 +162,10 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+ 
+    instance->vk.physical_devices.try_create_for_drm =
+       nvk_create_drm_physical_device;
++#if DETECT_OS_APPLE
++   instance->vk.physical_devices.enumerate =
++      nvk_xnu_enumerate_physical_devices;
++#endif
+    instance->vk.physical_devices.destroy = nvk_physical_device_destroy;
+ 
+    const struct build_id_note *note =
+diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+index e5ddf24..fbb2b84 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -16,7 +16,9 @@
+ #include "nvk_shader.h"
+ #include "nvk_wsi.h"
+ #include "nvkmd/nvkmd.h"
++#if !DETECT_OS_APPLE
+ #include "nvkmd/nouveau/nvkmd_nouveau.h"
++#endif
+ #include "git_sha1.h"
+ #include "util/detect_os.h"
+ #include "util/disk_cache.h"
+@@ -29,11 +31,17 @@
+ 
+ #include "vk_android.h"
+ #include "vk_device.h"
++#if !DETECT_OS_APPLE
+ #include "vk_drm_syncobj.h"
++#endif
+ #include "vk_shader_module.h"
+ #include "vulkan/wsi/wsi_common.h"
+ 
++#if DETECT_OS_APPLE
++#include <sys/types.h> /* major()/minor() */
++#else
+ #include <sys/sysmacros.h>
++#endif
+ 
+ #include "nv_push.h"
+ #include "cl90c0.h"
+@@ -1326,20 +1334,17 @@ nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
+    return pdev->info.vram_size_B - used;
+ }
+ 
+-VkResult
+-nvk_create_drm_physical_device(struct vk_instance *_instance,
+-                               struct _drmDevice *drm_device,
+-                               struct vk_physical_device **pdev_out)
++/* Takes ownership of nvkmd (destroyed on failure).  Split out of
++ * nvk_create_drm_physical_device so non-DRM backends (nvkmd/xnu) can share
++ * the rest of physical-device creation. */
++static VkResult
++nvk_create_physical_device_for_nvkmd(struct vk_instance *_instance,
++                                     struct nvkmd_pdev *nvkmd,
++                                     struct vk_physical_device **pdev_out)
+ {
+    struct nvk_instance *instance = (struct nvk_instance *)_instance;
+    VkResult result;
+ 
+-   struct nvkmd_pdev *nvkmd;
+-   result = nvkmd_try_create_pdev_for_drm(drm_device, &instance->vk.base,
+-                                          instance->debug_flags, &nvkmd);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+    /* We don't support anything pre-Kepler */
+    if (nvkmd->dev_info.cls_eng3d < KEPLER_A) {
+       result = VK_ERROR_INCOMPATIBLE_DRIVER;
+@@ -1897,3 +1902,49 @@ nvk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(VkPhysicalDevice physicalDev
+ 
+    return vk_outarray_status(&out);
+ }
++
++VkResult
++nvk_create_drm_physical_device(struct vk_instance *_instance,
++                               struct _drmDevice *drm_device,
++                               struct vk_physical_device **pdev_out)
++{
++   struct nvk_instance *instance = (struct nvk_instance *)_instance;
++
++   struct nvkmd_pdev *nvkmd;
++   VkResult result = nvkmd_try_create_pdev_for_drm(drm_device,
++                                                   &instance->vk.base,
++                                                   instance->debug_flags,
++                                                   &nvkmd);
++   if (result != VK_SUCCESS)
++      return result;
++
++   return nvk_create_physical_device_for_nvkmd(_instance, nvkmd, pdev_out);
++}
++
++#if DETECT_OS_APPLE
++/* vk_instance::physical_devices.enumerate for macOS (no DRM). */
++VkResult
++nvk_xnu_enumerate_physical_devices(struct vk_instance *_instance)
++{
++   struct nvk_instance *instance = (struct nvk_instance *)_instance;
++
++   struct nvkmd_pdev *nvkmd;
++   VkResult result = nvkmd_try_create_pdev_for_xnu(&instance->vk.base,
++                                                   instance->debug_flags,
++                                                   &nvkmd);
++   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++      return VK_SUCCESS; /* no device: enumerate zero GPUs */
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct vk_physical_device *pdev;
++   result = nvk_create_physical_device_for_nvkmd(_instance, nvkmd, &pdev);
++   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++      return VK_SUCCESS;
++   if (result != VK_SUCCESS)
++      return result;
++
++   list_addtail(&pdev->link, &instance->vk.physical_devices.list);
++   return VK_SUCCESS;
++}
++#endif
+diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
+index b104b15..84fe023 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -6,6 +6,7 @@
+ #define NVK_PHYSICAL_DEVICE_H 1
+ 
+ #include "nvk_private.h"
++#include "util/detect_os.h"
+ 
+ #include "nvk_debug.h"
+ #include "nv_device_info.h"
+@@ -84,6 +85,10 @@ VkResult nvk_create_drm_physical_device(struct vk_instance *vk_instance,
+                                         struct _drmDevice *drm_device,
+                                         struct vk_physical_device **pdev_out);
+ 
++#if DETECT_OS_APPLE
++VkResult nvk_xnu_enumerate_physical_devices(struct vk_instance *vk_instance);
++#endif
++
+ void nvk_physical_device_destroy(struct vk_physical_device *vk_device);
+ 
+ VkExtent2D nvk_max_shading_rate(const struct nvk_physical_device *pdev,
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
+index bac54d3..28ade6b 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -4,7 +4,12 @@
+  */
+ 
+ #include "nvkmd.h"
++#include "util/detect_os.h"
++#if DETECT_OS_APPLE
++#include "xnu/nvkmd_xnu.h"
++#else
+ #include "nouveau/nvkmd_nouveau.h"
++#endif
+ 
+ #include <inttypes.h>
+ 
+@@ -88,10 +93,24 @@ nvkmd_try_create_pdev_for_drm(struct _drmDevice *drm_device,
+                               enum nvk_debug debug_flags,
+                               struct nvkmd_pdev **pdev_out)
+ {
++#if DETECT_OS_APPLE
++   return VK_ERROR_INCOMPATIBLE_DRIVER; /* no DRM devices on XNU */
++#else
+    return nvkmd_nouveau_try_create_pdev(drm_device, log_obj,
+                                         debug_flags, pdev_out);
++#endif
+ }
+ 
++#if DETECT_OS_APPLE
++VkResult
++nvkmd_try_create_pdev_for_xnu(struct vk_object_base *log_obj,
++                              enum nvk_debug debug_flags,
++                              struct nvkmd_pdev **pdev_out)
++{
++   return nvkmd_xnu_try_create_pdev(log_obj, debug_flags, pdev_out);
++}
++#endif
++
+ VkResult
+ nvkmd_dev_alloc_mapped_mem(struct nvkmd_dev *dev,
+                            struct vk_object_base *log_obj,
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index 1aa990e..55f4dc3 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -374,6 +374,13 @@ nvkmd_try_create_pdev_for_drm(struct _drmDevice *drm_device,
+                               enum nvk_debug debug_flags,
+                               struct nvkmd_pdev **pdev_out);
+ 
++/* macOS: create the (only) XNU physical device, or return
++ * VK_ERROR_INCOMPATIBLE_DRIVER if none is available. */
++VkResult MUST_CHECK
++nvkmd_try_create_pdev_for_xnu(struct vk_object_base *log_obj,
++                              enum nvk_debug debug_flags,
++                              struct nvkmd_pdev **pdev_out);
++
+ static inline void
+ nvkmd_pdev_destroy(struct nvkmd_pdev *pdev)
+ {
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+new file mode 100644
+index 0000000..b36b4eb
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu.h
+@@ -0,0 +1,163 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * Based on nvkmd/nouveau (Copyright © 2024 Collabora Ltd. and Red Hat Inc.)
++ * SPDX-License-Identifier: MIT
++ *
++ * nvkmd/xnu — NVK kernel-mode-driver backend for macOS (XNU).
++ *
++ * Stage A implementation: a *mock* GPU that lives entirely in host memory.
++ *   - Memory objects are anonymous host allocations.
++ *   - VA ranges come from the same heaps/layout as nvkmd/nouveau.
++ *   - Binds are recorded in a VA -> host translation table.
++ *   - exec() translates each push buffer through that table and writes it to
++ *     a trace file (decoded with vk_push_print) instead of submitting it.
++ *   - Sync objects are CPU-only (mutex/condvar); work "completes" at submit.
++ * Nothing touches a GPU or the kernel.  Selected with NVK_XNU_MOCK=1.
++ * A later stage replaces the internals of each op with IOUserClient calls
++ * into PascalGPU.kext while keeping these structures and the ops tables.
++ */
++#ifndef NVKMD_XNU_H
++#define NVKMD_XNU_H 1
++
++#include "nvkmd/nvkmd.h"
++#include "util/simple_mtx.h"
++#include "util/vma.h"
++#include "c11/threads.h"
++#include "vk_sync.h"
++
++#include <stdio.h>
++
++/* Same VA layout as nvkmd/nouveau so traces are comparable with Linux. */
++#define NVKMD_XNU_HEAP_START        ((uint64_t)4096)
++#define NVKMD_XNU_HEAP_END          ((uint64_t)(1ull << 38))
++#define NVKMD_XNU_REPLAY_HEAP_START NVKMD_XNU_HEAP_END
++/* nouveau: NOUVEAU_WS_DEVICE_KERNEL_RESERVATION_START */
++#define NVKMD_XNU_REPLAY_HEAP_END   ((uint64_t)(1ull << 39))
++
++/* ---- CPU sync (mock) ---------------------------------------------------- */
++
++struct nvkmd_xnu_sync {
++   struct vk_sync base;
++   uint64_t value;
++};
++
++extern const struct vk_sync_type nvkmd_xnu_binary_sync_type;
++extern const struct vk_sync_type nvkmd_xnu_timeline_sync_type;
++
++/* ---- pdev ----------------------------------------------------------------- */
++
++struct nvkmd_xnu_pdev {
++   struct nvkmd_pdev base;
++   const struct vk_sync_type *sync_types[3];
++};
++
++NVKMD_DECL_SUBCLASS(pdev, xnu);
++
++/* Returns VK_ERROR_INCOMPATIBLE_DRIVER unless NVK_XNU_MOCK=1. */
++VkResult nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
++                                   enum nvk_debug debug_flags,
++                                   struct nvkmd_pdev **pdev_out);
++
++/* ---- dev ------------------------------------------------------------------ */
++
++struct nvkmd_xnu_binding {
++   uint64_t va;        /* GPU virtual address of first byte */
++   uint64_t range_B;
++   struct nvkmd_xnu_mem *mem;
++   uint64_t mem_offset_B;
++};
++
++struct nvkmd_xnu_dev {
++   struct nvkmd_dev base;
++
++   simple_mtx_t heap_mutex;
++   struct util_vma_heap heap;
++   struct util_vma_heap replay_heap;
++
++   /* Mock page tables: unsorted array of live bindings. */
++   simple_mtx_t bind_mutex;
++   struct nvkmd_xnu_binding *binds;
++   uint32_t bind_count, bind_cap;
++
++   /* Trace output (NVK_XNU_TRACE=<path>, default stderr summary only). */
++   simple_mtx_t trace_mutex;
++   FILE *trace;
++   uint64_t exec_seq;
++   uint64_t mem_seq;
++};
++
++NVKMD_DECL_SUBCLASS(dev, xnu);
++
++VkResult nvkmd_xnu_create_dev(struct nvkmd_pdev *pdev,
++                              struct vk_object_base *log_obj,
++                              struct nvkmd_dev **dev_out);
++
++/* Translate a GPU VA range to host memory; NULL if not fully bound. */
++void *nvkmd_xnu_dev_translate(struct nvkmd_xnu_dev *dev,
++                              uint64_t va, uint64_t size_B);
++
++/* ---- mem ------------------------------------------------------------------ */
++
++struct nvkmd_xnu_mem {
++   struct nvkmd_mem base;
++   void *host;          /* backing store */
++   uint64_t host_size_B;
++   uint32_t handle;     /* for log_handle() */
++};
++
++NVKMD_DECL_SUBCLASS(mem, xnu);
++
++VkResult nvkmd_xnu_alloc_mem(struct nvkmd_dev *dev,
++                             struct vk_object_base *log_obj,
++                             uint64_t size_B, uint64_t align_B,
++                             enum nvkmd_mem_flags flags,
++                             struct nvkmd_mem **mem_out);
++
++VkResult nvkmd_xnu_alloc_tiled_mem(struct nvkmd_dev *dev,
++                                   struct vk_object_base *log_obj,
++                                   uint64_t size_B, uint64_t align_B,
++                                   uint8_t pte_kind, uint16_t tile_mode,
++                                   enum nvkmd_mem_flags flags,
++                                   struct nvkmd_mem **mem_out);
++
++VkResult nvkmd_xnu_import_dma_buf(struct nvkmd_dev *dev,
++                                  struct vk_object_base *log_obj,
++                                  int fd, struct nvkmd_mem **mem_out);
++
++/* ---- va ------------------------------------------------------------------- */
++
++struct nvkmd_xnu_va {
++   struct nvkmd_va base;
++};
++
++NVKMD_DECL_SUBCLASS(va, xnu);
++
++VkResult nvkmd_xnu_alloc_va(struct nvkmd_dev *dev,
++                            struct vk_object_base *log_obj,
++                            enum nvkmd_va_flags flags, uint8_t pte_kind,
++                            uint64_t size_B, uint64_t align_B,
++                            uint64_t fixed_addr, struct nvkmd_va **va_out);
++
++VkResult nvkmd_xnu_va_bind_locked(struct nvkmd_xnu_dev *dev,
++                                  uint64_t va, uint64_t range_B,
++                                  struct nvkmd_xnu_mem *mem,
++                                  uint64_t mem_offset_B);
++void nvkmd_xnu_va_unbind_locked(struct nvkmd_xnu_dev *dev,
++                                uint64_t va, uint64_t range_B);
++
++/* ---- ctx ------------------------------------------------------------------ */
++
++struct nvkmd_xnu_ctx {
++   struct nvkmd_ctx base;
++   enum nvkmd_engines engines;
++   uint32_t id;
++};
++
++NVKMD_DECL_SUBCLASS(ctx, xnu);
++
++VkResult nvkmd_xnu_create_ctx(struct nvkmd_dev *dev,
++                              struct vk_object_base *log_obj,
++                              enum nvkmd_engines engines,
++                              struct nvkmd_ctx **ctx_out);
++
++#endif /* NVKMD_XNU_H */
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+new file mode 100644
+index 0000000..abfdb0c
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_ctx.c
+@@ -0,0 +1,164 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * Based on nvkmd/nouveau (Copyright © 2024 Collabora Ltd. and Red Hat Inc.)
++ * SPDX-License-Identifier: MIT
++ *
++ * Contexts.  nouveau uses two kinds (exec = DRM_NOUVEAU_EXEC channel,
++ * bind = DRM_NOUVEAU_VM_BIND queue).  The mock needs only one: everything is
++ * performed synchronously at submit time on the calling thread.
++ */
++#include "nvkmd_xnu.h"
++
++#include "util/u_atomic.h"
++#include "util/u_memory.h"
++#include "vk_log.h"
++#include "nv_push.h"
++
++#include <inttypes.h>
++
++static uint32_t ctx_id_seq;
++
++VkResult
++nvkmd_xnu_create_ctx(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
++                     enum nvkmd_engines engines, struct nvkmd_ctx **ctx_out)
++{
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_dev);
++
++   struct nvkmd_xnu_ctx *ctx = CALLOC_STRUCT(nvkmd_xnu_ctx);
++   if (ctx == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   ctx->base.ops = &nvkmd_xnu_ctx_ops;
++   ctx->base.dev = &dev->base;
++   ctx->engines = engines;
++   ctx->id = p_atomic_inc_return(&ctx_id_seq);
++
++   if (dev->trace) {
++      simple_mtx_lock(&dev->trace_mutex);
++      fprintf(dev->trace, "ctx %u create engines=0x%x%s%s%s%s%s%s\n", ctx->id,
++              engines,
++              (engines & NVKMD_ENGINE_COPY) ? " COPY" : "",
++              (engines & NVKMD_ENGINE_2D) ? " 2D" : "",
++              (engines & NVKMD_ENGINE_3D) ? " 3D" : "",
++              (engines & NVKMD_ENGINE_M2MF) ? " M2MF" : "",
++              (engines & NVKMD_ENGINE_COMPUTE) ? " COMPUTE" : "",
++              (engines & NVKMD_ENGINE_BIND) ? " BIND" : "");
++      simple_mtx_unlock(&dev->trace_mutex);
++   }
++
++   *ctx_out = &ctx->base;
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_xnu_ctx_destroy(struct nvkmd_ctx *_ctx)
++{
++   FREE(nvkmd_xnu_ctx(_ctx));
++}
++
++static VkResult
++nvkmd_xnu_ctx_wait(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
++                   uint32_t wait_count, const struct vk_sync_wait *waits)
++{
++   if (wait_count == 0)
++      return VK_SUCCESS;
++
++   /* All syncs handed to us are ours (pdev->sync_types), and our wait_many
++    * ignores the vk_device argument. */
++   return nvkmd_xnu_timeline_sync_type.wait_many(NULL, wait_count, waits,
++                                                 VK_SYNC_WAIT_COMPLETE,
++                                                 UINT64_MAX);
++}
++
++static VkResult
++nvkmd_xnu_ctx_exec(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
++                   uint32_t exec_count, const struct nvkmd_ctx_exec *execs)
++{
++   struct nvkmd_xnu_ctx *ctx = nvkmd_xnu_ctx(_ctx);
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_ctx->dev);
++
++   for (uint32_t i = 0; i < exec_count; i++) {
++      const struct nvkmd_ctx_exec *e = &execs[i];
++      uint32_t *dw = nvkmd_xnu_dev_translate(dev, e->addr, e->size_B);
++
++      simple_mtx_lock(&dev->trace_mutex);
++      const uint64_t seq = ++dev->exec_seq;
++      if (dev->trace) {
++         fprintf(dev->trace, "exec %" PRIu64 " ctx %u va=0x%" PRIx64
++                 " size=%u B%s%s\n", seq, ctx->id, e->addr, e->size_B,
++                 e->incomplete ? " incomplete" : "",
++                 e->no_prefetch ? " no_prefetch" : "");
++         if (dw == NULL) {
++            fprintf(dev->trace, "  !! push buffer not (fully) bound\n");
++         } else {
++            struct nv_push push;
++            nv_push_init(&push, dw, e->size_B / 4);
++            push.end = push.start + e->size_B / 4;
++            vk_push_print(dev->trace, &push, &dev->base.pdev->dev_info);
++         }
++         fflush(dev->trace);
++      }
++      simple_mtx_unlock(&dev->trace_mutex);
++
++      if (dw == NULL)
++         return vk_errorf(log_obj, VK_ERROR_DEVICE_LOST,
++                          "nvkmd/xnu mock: push at 0x%" PRIx64 " not bound",
++                          e->addr);
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_xnu_ctx_bind(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
++                   uint32_t bind_count, const struct nvkmd_ctx_bind *binds)
++{
++   for (uint32_t i = 0; i < bind_count; i++) {
++      const struct nvkmd_ctx_bind *b = &binds[i];
++      VkResult result;
++      if (b->op == NVKMD_BIND_OP_BIND)
++         result = nvkmd_va_bind_mem(b->va, log_obj, b->va_offset_B, b->mem,
++                                    b->mem_offset_B, b->range_B);
++      else
++         result = nvkmd_va_unbind(b->va, log_obj, b->va_offset_B, b->range_B);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_xnu_ctx_signal(struct nvkmd_ctx *_ctx, struct vk_object_base *log_obj,
++                     uint32_t signal_count,
++                     const struct vk_sync_signal *signals)
++{
++   /* Work already completed in exec()/bind(), so signal immediately. */
++   for (uint32_t i = 0; i < signal_count; i++) {
++      VkResult result = signals[i].sync->type->signal(NULL, signals[i].sync,
++                                                      signals[i].signal_value);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_xnu_ctx_flush(struct nvkmd_ctx *ctx, struct vk_object_base *log_obj)
++{
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_xnu_ctx_sync(struct nvkmd_ctx *ctx, struct vk_object_base *log_obj)
++{
++   return VK_SUCCESS;
++}
++
++const struct nvkmd_ctx_ops nvkmd_xnu_ctx_ops = {
++   .destroy = nvkmd_xnu_ctx_destroy,
++   .wait = nvkmd_xnu_ctx_wait,
++   .exec = nvkmd_xnu_ctx_exec,
++   .bind = nvkmd_xnu_ctx_bind,
++   .signal = nvkmd_xnu_ctx_signal,
++   .flush = nvkmd_xnu_ctx_flush,
++   .sync = nvkmd_xnu_ctx_sync,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+new file mode 100644
+index 0000000..0f91708
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+@@ -0,0 +1,120 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * Based on nvkmd/nouveau (Copyright © 2024 Collabora Ltd. and Red Hat Inc.)
++ * SPDX-License-Identifier: MIT
++ */
++#include "nvkmd_xnu.h"
++
++#include "util/os_time.h"
++#include "util/u_debug.h"
++#include "util/u_memory.h"
++#include "vk_log.h"
++
++#include <inttypes.h>
++
++VkResult
++nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
++                     struct vk_object_base *log_obj,
++                     struct nvkmd_dev **dev_out)
++{
++   struct nvkmd_xnu_pdev *pdev = nvkmd_xnu_pdev(_pdev);
++
++   struct nvkmd_xnu_dev *dev = CALLOC_STRUCT(nvkmd_xnu_dev);
++   if (dev == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   dev->base.ops = &nvkmd_xnu_dev_ops;
++   dev->base.pdev = &pdev->base;
++   dev->base.va_start = 0;
++   dev->base.va_end = NVKMD_XNU_REPLAY_HEAP_END;
++
++   list_inithead(&dev->base.mems);
++   simple_mtx_init(&dev->base.mems_mutex, mtx_plain);
++
++   simple_mtx_init(&dev->heap_mutex, mtx_plain);
++   STATIC_ASSERT(NVKMD_XNU_HEAP_START < NVKMD_XNU_HEAP_END);
++   util_vma_heap_init(&dev->heap, NVKMD_XNU_HEAP_START,
++                      NVKMD_XNU_HEAP_END - NVKMD_XNU_HEAP_START);
++   STATIC_ASSERT(NVKMD_XNU_REPLAY_HEAP_START < NVKMD_XNU_REPLAY_HEAP_END);
++   util_vma_heap_init(&dev->replay_heap, NVKMD_XNU_REPLAY_HEAP_START,
++                      NVKMD_XNU_REPLAY_HEAP_END - NVKMD_XNU_REPLAY_HEAP_START);
++
++   simple_mtx_init(&dev->bind_mutex, mtx_plain);
++   simple_mtx_init(&dev->trace_mutex, mtx_plain);
++
++   const char *trace_path = debug_get_option("NVK_XNU_TRACE", NULL);
++   if (trace_path != NULL) {
++      dev->trace = fopen(trace_path, "w");
++      if (dev->trace == NULL) {
++         FREE(dev);
++         return vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                          "NVK_XNU_TRACE: cannot open %s", trace_path);
++      }
++      fprintf(dev->trace, "# nvkmd/xnu mock trace — %s (chipset 0x%x, sm%u)\n",
++              pdev->base.dev_info.device_name, pdev->base.dev_info.chipset,
++              pdev->base.dev_info.sm);
++   }
++
++   *dev_out = &dev->base;
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_xnu_dev_destroy(struct nvkmd_dev *_dev)
++{
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_dev);
++
++   if (dev->trace) {
++      fprintf(dev->trace, "# end: %" PRIu64 " execs, %u live bindings\n",
++              dev->exec_seq, dev->bind_count);
++      fclose(dev->trace);
++   }
++   util_vma_heap_finish(&dev->heap);
++   util_vma_heap_finish(&dev->replay_heap);
++   free(dev->binds);
++   simple_mtx_destroy(&dev->trace_mutex);
++   simple_mtx_destroy(&dev->bind_mutex);
++   simple_mtx_destroy(&dev->heap_mutex);
++   simple_mtx_destroy(&dev->base.mems_mutex);
++   FREE(dev);
++}
++
++static uint64_t
++nvkmd_xnu_dev_get_gpu_timestamp(struct nvkmd_dev *dev)
++{
++   /* Mock: GPU timestamps are host monotonic nanoseconds. */
++   return os_time_get_nano();
++}
++
++static int
++nvkmd_xnu_dev_get_drm_fd(struct nvkmd_dev *dev)
++{
++   return -1;
++}
++
++void *
++nvkmd_xnu_dev_translate(struct nvkmd_xnu_dev *dev, uint64_t va, uint64_t size_B)
++{
++   void *host = NULL;
++   simple_mtx_lock(&dev->bind_mutex);
++   for (uint32_t i = 0; i < dev->bind_count; i++) {
++      const struct nvkmd_xnu_binding *b = &dev->binds[i];
++      if (va >= b->va && va + size_B <= b->va + b->range_B) {
++         host = (char *)b->mem->host + b->mem_offset_B + (va - b->va);
++         break;
++      }
++   }
++   simple_mtx_unlock(&dev->bind_mutex);
++   return host;
++}
++
++const struct nvkmd_dev_ops nvkmd_xnu_dev_ops = {
++   .destroy = nvkmd_xnu_dev_destroy,
++   .get_gpu_timestamp = nvkmd_xnu_dev_get_gpu_timestamp,
++   .get_drm_fd = nvkmd_xnu_dev_get_drm_fd,
++   .alloc_mem = nvkmd_xnu_alloc_mem,
++   .alloc_tiled_mem = nvkmd_xnu_alloc_tiled_mem,
++   .import_dma_buf = nvkmd_xnu_import_dma_buf,
++   .alloc_va = nvkmd_xnu_alloc_va,
++   .create_ctx = nvkmd_xnu_create_ctx,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c
+new file mode 100644
+index 0000000..4934cff
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_mem.c
+@@ -0,0 +1,174 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * Based on nvkmd/nouveau (Copyright © 2024 Collabora Ltd. and Red Hat Inc.)
++ * SPDX-License-Identifier: MIT
++ */
++#include "nvkmd_xnu.h"
++
++#include "util/bitscan.h"
++#include "util/u_math.h"
++#include "util/u_memory.h"
++#include "vk_log.h"
++
++#include <inttypes.h>
++#include <sys/mman.h>
++
++VkResult
++nvkmd_xnu_alloc_mem(struct nvkmd_dev *dev, struct vk_object_base *log_obj,
++                    uint64_t size_B, uint64_t align_B,
++                    enum nvkmd_mem_flags flags, struct nvkmd_mem **mem_out)
++{
++   return nvkmd_xnu_alloc_tiled_mem(dev, log_obj, size_B, align_B,
++                                    0 /* pte_kind */, 0 /* tile_mode */,
++                                    flags, mem_out);
++}
++
++VkResult
++nvkmd_xnu_alloc_tiled_mem(struct nvkmd_dev *_dev,
++                          struct vk_object_base *log_obj,
++                          uint64_t size_B, uint64_t align_B,
++                          uint8_t pte_kind, uint16_t tile_mode,
++                          enum nvkmd_mem_flags flags,
++                          struct nvkmd_mem **mem_out)
++{
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_dev);
++   VkResult result;
++
++   /* Same contract as nvkmd/nouveau: exactly one placement flag. */
++   assert(util_bitcount(flags & (NVKMD_MEM_LOCAL |
++                                 NVKMD_MEM_GART |
++                                 NVKMD_MEM_VRAM)) == 1);
++   if (flags & NVKMD_MEM_SHARED)
++      return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                       "nvkmd/xnu mock: shared memory not supported");
++
++   const uint32_t mem_align_B = _dev->pdev->bind_align_B;
++   size_B = align64(size_B, mem_align_B);
++   assert(util_is_power_of_two_or_zero64(align_B));
++   const uint64_t va_align_B = MAX2(mem_align_B, align_B);
++
++   struct nvkmd_xnu_mem *mem = CALLOC_STRUCT(nvkmd_xnu_mem);
++   if (mem == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   /* Anonymous mappings are page aligned and zero-filled, like fresh BOs. */
++   mem->host = mmap(NULL, size_B, PROT_READ | PROT_WRITE,
++                    MAP_PRIVATE | MAP_ANON, -1, 0);
++   if (mem->host == MAP_FAILED) {
++      FREE(mem);
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "nvkmd/xnu mock: mmap of %" PRIu64 " B failed", size_B);
++   }
++   mem->host_size_B = size_B;
++
++   nvkmd_mem_init(&dev->base, &mem->base, &nvkmd_xnu_mem_ops,
++                  flags, size_B, _dev->pdev->bind_align_B);
++
++   simple_mtx_lock(&dev->trace_mutex);
++   mem->handle = (uint32_t)++dev->mem_seq;
++   simple_mtx_unlock(&dev->trace_mutex);
++
++   const enum nvkmd_va_flags va_flags =
++      (flags & NVKMD_MEM_GART) ? NVKMD_VA_GART : 0;
++   result = nvkmd_dev_alloc_va(&dev->base, log_obj, va_flags, pte_kind,
++                               size_B, va_align_B, 0 /* fixed_addr */,
++                               &mem->base.va);
++   if (result != VK_SUCCESS)
++      goto fail_host;
++
++   result = nvkmd_va_bind_mem(mem->base.va, log_obj, 0 /* va_offset_B */,
++                              &mem->base, 0 /* mem_offset_B */, size_B);
++   if (result != VK_SUCCESS)
++      goto fail_va;
++
++   if (dev->trace) {
++      simple_mtx_lock(&dev->trace_mutex);
++      fprintf(dev->trace, "mem #%u alloc %" PRIu64 " B flags=0x%x pte_kind=0x%x "
++              "tile=0x%x va=0x%" PRIx64 "\n", mem->handle, size_B, flags,
++              pte_kind, tile_mode, mem->base.va->addr);
++      simple_mtx_unlock(&dev->trace_mutex);
++   }
++
++   *mem_out = &mem->base;
++   return VK_SUCCESS;
++
++fail_va:
++   nvkmd_va_free(mem->base.va);
++fail_host:
++   munmap(mem->host, mem->host_size_B);
++   FREE(mem);
++   return result;
++}
++
++VkResult
++nvkmd_xnu_import_dma_buf(struct nvkmd_dev *dev, struct vk_object_base *log_obj,
++                         int fd, struct nvkmd_mem **mem_out)
++{
++   return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                    "nvkmd/xnu: dma-buf does not exist on XNU");
++}
++
++static void
++nvkmd_xnu_mem_free(struct nvkmd_mem *_mem)
++{
++   struct nvkmd_xnu_mem *mem = nvkmd_xnu_mem(_mem);
++
++   nvkmd_va_free(mem->base.va);
++   munmap(mem->host, mem->host_size_B);
++   FREE(mem);
++}
++
++static VkResult
++nvkmd_xnu_mem_map(struct nvkmd_mem *_mem, struct vk_object_base *log_obj,
++                  enum nvkmd_mem_map_flags map_flags, void *fixed_addr,
++                  void **map_out)
++{
++   struct nvkmd_xnu_mem *mem = nvkmd_xnu_mem(_mem);
++
++   /* has_map_fixed = false, so NVK never asks for a placed mapping. */
++   if (map_flags & NVKMD_MEM_MAP_FIXED)
++      return vk_error(log_obj, VK_ERROR_MEMORY_MAP_FAILED);
++   if (!(mem->base.flags & NVKMD_MEM_CAN_MAP))
++      return vk_error(log_obj, VK_ERROR_MEMORY_MAP_FAILED);
++
++   /* The mock's "GPU memory" *is* host memory, so every mapping aliases it. */
++   *map_out = mem->host;
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_xnu_mem_unmap(struct nvkmd_mem *mem, enum nvkmd_mem_map_flags flags,
++                    void *map)
++{
++   /* Nothing to undo: map returned the backing store itself. */
++}
++
++static VkResult
++nvkmd_xnu_mem_overmap(struct nvkmd_mem *mem, struct vk_object_base *log_obj,
++                      enum nvkmd_mem_map_flags flags, void *map)
++{
++   return vk_error(log_obj, VK_ERROR_FEATURE_NOT_PRESENT); /* has_overmap = false */
++}
++
++static VkResult
++nvkmd_xnu_mem_export_dma_buf(struct nvkmd_mem *mem,
++                             struct vk_object_base *log_obj, int *fd_out)
++{
++   return vk_errorf(log_obj, VK_ERROR_FEATURE_NOT_PRESENT,
++                    "nvkmd/xnu: dma-buf does not exist on XNU");
++}
++
++static uint32_t
++nvkmd_xnu_mem_log_handle(struct nvkmd_mem *mem)
++{
++   return nvkmd_xnu_mem(mem)->handle;
++}
++
++const struct nvkmd_mem_ops nvkmd_xnu_mem_ops = {
++   .free = nvkmd_xnu_mem_free,
++   .map = nvkmd_xnu_mem_map,
++   .unmap = nvkmd_xnu_mem_unmap,
++   .overmap = nvkmd_xnu_mem_overmap,
++   .export_dma_buf = nvkmd_xnu_mem_export_dma_buf,
++   .log_handle = nvkmd_xnu_mem_log_handle,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+new file mode 100644
+index 0000000..db9d5dd
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+@@ -0,0 +1,106 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * Based on nvkmd/nouveau (Copyright © 2024 Collabora Ltd. and Red Hat Inc.)
++ * SPDX-License-Identifier: MIT
++ */
++#include "nvkmd_xnu.h"
++
++#include "util/os_misc.h"
++#include "util/u_debug.h"
++#include "util/u_memory.h"
++#include "vk_log.h"
++
++#include "nv_device_info.h"
++
++#include <string.h>
++
++/* GP107M as measured on the target machine (EX-D-001, Linux 6.8 + Mesa
++ * 25.2.8): PCI 10de:1c8d rev a1, PMC_BOOT_0 0x137000a1, 4096 MiB GDDR5.
++ * Engine classes: headers/nvidia/classes (GP10x = *_B variants).
++ * GPC/TPC counts: public GTX 1050 Mobile spec (5 SMs) — they only affect
++ * QMD/shared-memory sizing, never instruction selection. */
++static const struct nv_device_info gp107m_mock_info = {
++   .type = NV_DEVICE_TYPE_DIS,
++   .device_id = 0x1c8d,
++   .chipset = 0x137,
++   .device_name = "NVIDIA GeForce GTX 1050 (xnu-mock)",
++   .chipset_name = "GP107",
++   .pci = { .domain = 0, .bus = 1, .dev = 0, .func = 0, .revision_id = 0xa1 },
++   .sm = 61,
++   .gpc_count = 2,
++   .tpc_count = 5,
++   .mp_per_tpc = 1,
++   .max_warps_per_mp = 64,
++   .cls_copy = 0xc1b5,     /* PASCAL_DMA_COPY_B */
++   .cls_eng2d = 0x902d,    /* FERMI_TWOD_A */
++   .cls_eng3d = 0xc197,    /* PASCAL_B */
++   .cls_m2mf = 0xa140,     /* KEPLER_INLINE_TO_MEMORY_B */
++   .cls_compute = 0xc1c0,  /* PASCAL_COMPUTE_B */
++   .vram_size_B = 4096ull << 20,
++   .bar_size_B = 256ull << 20,
++};
++
++VkResult
++nvkmd_xnu_try_create_pdev(struct vk_object_base *log_obj,
++                          enum nvk_debug debug_flags,
++                          struct nvkmd_pdev **pdev_out)
++{
++   /* Only the mock exists in Stage A; without opt-in we report no device. */
++   if (!debug_get_bool_option("NVK_XNU_MOCK", false))
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++   struct nvkmd_xnu_pdev *pdev = CALLOC_STRUCT(nvkmd_xnu_pdev);
++   if (pdev == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   pdev->base.ops = &nvkmd_xnu_pdev_ops;
++   pdev->base.debug_flags = debug_flags;
++   pdev->base.dev_info = gp107m_mock_info;
++   pdev->base.kmd_info = (struct nvkmd_info) {
++      .has_dma_buf = false,
++      .has_get_vram_used = false,
++      .has_alloc_tiled = true,   /* tiling is metadata only for the mock */
++      .has_map_fixed = false,
++      .has_overmap = false,
++   };
++
++   uint64_t os_page_size;
++   os_get_page_size(&os_page_size);
++   assert(os_page_size <= UINT32_MAX);
++   pdev->base.bind_align_B = os_page_size;
++
++   /* No DRM nodes on macOS: render_dev/primary_dev stay 0. */
++
++   pdev->sync_types[0] = &nvkmd_xnu_timeline_sync_type;
++   pdev->sync_types[1] = &nvkmd_xnu_binary_sync_type;
++   pdev->sync_types[2] = NULL;
++   pdev->base.sync_types = pdev->sync_types;
++
++   *pdev_out = &pdev->base;
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_xnu_pdev_destroy(struct nvkmd_pdev *_pdev)
++{
++   FREE(nvkmd_xnu_pdev(_pdev));
++}
++
++static uint64_t
++nvkmd_xnu_pdev_get_vram_used(struct nvkmd_pdev *pdev)
++{
++   return 0; /* has_get_vram_used = false */
++}
++
++static int
++nvkmd_xnu_pdev_get_drm_primary_fd(struct nvkmd_pdev *pdev)
++{
++   return -1; /* no DRM on XNU */
++}
++
++const struct nvkmd_pdev_ops nvkmd_xnu_pdev_ops = {
++   .destroy = nvkmd_xnu_pdev_destroy,
++   .get_vram_used = nvkmd_xnu_pdev_get_vram_used,
++   .get_drm_primary_fd = nvkmd_xnu_pdev_get_drm_primary_fd,
++   .create_dev = nvkmd_xnu_create_dev,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c
+new file mode 100644
+index 0000000..ba2c896
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c
+@@ -0,0 +1,179 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * SPDX-License-Identifier: MIT
++ *
++ * CPU-only vk_sync types for the nvkmd/xnu mock.  Because the mock completes
++ * all GPU work at submit time, "GPU wait" degenerates to a CPU wait done by
++ * the submitting thread, and "pending" equals "signaled".
++ *
++ * A single process-wide mutex/condvar protects every value; signal operations
++ * broadcast and waiters re-check their own conditions.  This is deliberately
++ * simple; the real XNU backend will back these with GPU semaphores.
++ */
++#include "nvkmd_xnu.h"
++
++#include "util/os_time.h"
++#include "vk_log.h"
++
++#include <errno.h>
++#include <time.h>
++
++static mtx_t sync_mtx;
++static cnd_t sync_cnd;
++static once_flag sync_once = ONCE_FLAG_INIT;
++
++static void
++sync_global_init(void)
++{
++   mtx_init(&sync_mtx, mtx_plain);
++   cnd_init(&sync_cnd);
++}
++
++static inline struct nvkmd_xnu_sync *
++to_xnu_sync(struct vk_sync *sync)
++{
++   return container_of(sync, struct nvkmd_xnu_sync, base);
++}
++
++static VkResult
++xnu_sync_init(struct vk_device *device, struct vk_sync *sync,
++              uint64_t initial_value)
++{
++   call_once(&sync_once, sync_global_init);
++   to_xnu_sync(sync)->value = initial_value;
++   return VK_SUCCESS;
++}
++
++static void
++xnu_sync_finish(struct vk_device *device, struct vk_sync *sync)
++{
++}
++
++static VkResult
++xnu_sync_signal(struct vk_device *device, struct vk_sync *sync,
++                uint64_t value)
++{
++   struct nvkmd_xnu_sync *s = to_xnu_sync(sync);
++   mtx_lock(&sync_mtx);
++   if (sync->flags & VK_SYNC_IS_TIMELINE) {
++      if (value > s->value)
++         s->value = value;
++   } else {
++      s->value = 1;
++   }
++   cnd_broadcast(&sync_cnd);
++   mtx_unlock(&sync_mtx);
++   return VK_SUCCESS;
++}
++
++static VkResult
++xnu_sync_get_value(struct vk_device *device, struct vk_sync *sync,
++                   uint64_t *value)
++{
++   mtx_lock(&sync_mtx);
++   *value = to_xnu_sync(sync)->value;
++   mtx_unlock(&sync_mtx);
++   return VK_SUCCESS;
++}
++
++static VkResult
++xnu_sync_reset(struct vk_device *device, struct vk_sync *sync)
++{
++   mtx_lock(&sync_mtx);
++   to_xnu_sync(sync)->value = 0;
++   mtx_unlock(&sync_mtx);
++   return VK_SUCCESS;
++}
++
++static VkResult
++xnu_sync_move(struct vk_device *device, struct vk_sync *dst,
++              struct vk_sync *src)
++{
++   mtx_lock(&sync_mtx);
++   to_xnu_sync(dst)->value = to_xnu_sync(src)->value;
++   to_xnu_sync(src)->value = 0;
++   cnd_broadcast(&sync_cnd);
++   mtx_unlock(&sync_mtx);
++   return VK_SUCCESS;
++}
++
++static bool
++wait_is_satisfied(const struct vk_sync_wait *w)
++{
++   const struct nvkmd_xnu_sync *s = to_xnu_sync(w->sync);
++   if (w->sync->flags & VK_SYNC_IS_TIMELINE)
++      return s->value >= w->wait_value;
++   return s->value != 0;
++}
++
++static VkResult
++xnu_sync_wait_many(struct vk_device *device, uint32_t wait_count,
++                   const struct vk_sync_wait *waits,
++                   enum vk_sync_wait_flags wait_flags,
++                   uint64_t abs_timeout_ns)
++{
++   const bool any = wait_flags & VK_SYNC_WAIT_ANY;
++   VkResult result = VK_SUCCESS;
++
++   mtx_lock(&sync_mtx);
++   for (;;) {
++      uint32_t done = 0;
++      for (uint32_t i = 0; i < wait_count; i++)
++         done += wait_is_satisfied(&waits[i]);
++
++      if (wait_count == 0 || (any ? done > 0 : done == wait_count))
++         break;
++
++      if (abs_timeout_ns == 0 || os_time_get_nano() >= (int64_t)abs_timeout_ns) {
++         result = VK_TIMEOUT;
++         break;
++      }
++
++      if (abs_timeout_ns == UINT64_MAX) {
++         cnd_wait(&sync_cnd, &sync_mtx);
++      } else {
++         /* os_time_get_nano() is CLOCK_MONOTONIC; C11 timedwait wants
++          * TIME_UTC, so convert the remaining duration. */
++         const int64_t rem = (int64_t)abs_timeout_ns - os_time_get_nano();
++         struct timespec ts;
++         timespec_get(&ts, TIME_UTC);
++         const int64_t abs = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec +
++                             (rem > 0 ? rem : 0);
++         ts.tv_sec = abs / 1000000000ll;
++         ts.tv_nsec = abs % 1000000000ll;
++         cnd_timedwait(&sync_cnd, &sync_mtx, &ts);
++      }
++   }
++   mtx_unlock(&sync_mtx);
++
++   return result;
++}
++
++#define XNU_SYNC_COMMON_FEATURES \
++   (VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_GPU_MULTI_WAIT | \
++    VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL | \
++    VK_SYNC_FEATURE_WAIT_ANY | VK_SYNC_FEATURE_WAIT_PENDING)
++
++const struct vk_sync_type nvkmd_xnu_binary_sync_type = {
++   .size = sizeof(struct nvkmd_xnu_sync),
++   .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_CPU_RESET |
++               XNU_SYNC_COMMON_FEATURES,
++   .init = xnu_sync_init,
++   .finish = xnu_sync_finish,
++   .signal = xnu_sync_signal,
++   .get_value = xnu_sync_get_value,
++   .reset = xnu_sync_reset,
++   .move = xnu_sync_move,
++   .wait_many = xnu_sync_wait_many,
++};
++
++const struct vk_sync_type nvkmd_xnu_timeline_sync_type = {
++   .size = sizeof(struct nvkmd_xnu_sync),
++   .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL |
++               XNU_SYNC_COMMON_FEATURES,
++   .init = xnu_sync_init,
++   .finish = xnu_sync_finish,
++   .signal = xnu_sync_signal,
++   .get_value = xnu_sync_get_value,
++   .wait_many = xnu_sync_wait_many,
++};
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c
+new file mode 100644
+index 0000000..0920c8b
+--- /dev/null
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_va.c
+@@ -0,0 +1,199 @@
++/*
++ * Copyright © 2026 Project HybridGPU
++ * Based on nvkmd/nouveau (Copyright © 2024 Collabora Ltd. and Red Hat Inc.)
++ * SPDX-License-Identifier: MIT
++ *
++ * VA management: identical heap policy to nvkmd/nouveau (normal + replay
++ * heaps).  Where nouveau issues DRM_NOUVEAU_VM_BIND, the mock edits its
++ * translation table.
++ */
++#include "nvkmd_xnu.h"
++
++#include "util/u_math.h"
++#include "util/u_memory.h"
++#include "vk_log.h"
++
++#include <inttypes.h>
++
++static VkResult MUST_CHECK
++alloc_heap_addr_locked(struct nvkmd_xnu_dev *dev, struct vk_object_base *log_obj,
++                       enum nvkmd_va_flags flags, uint64_t size_B,
++                       uint64_t align_B, uint64_t fixed_addr,
++                       uint64_t *addr_out)
++{
++   if (flags & NVKMD_VA_ALLOC_FIXED) {
++      assert(flags & NVKMD_VA_REPLAY);
++      if (fixed_addr < NVKMD_XNU_REPLAY_HEAP_START ||
++          fixed_addr >= NVKMD_XNU_REPLAY_HEAP_END)
++         return vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
++                          "Capture address 0x%" PRIx64 " not in the replay "
++                          "heap", fixed_addr);
++      if (fixed_addr & (align_B - 1))
++         return vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
++                          "Unaligned capture address: 0x%" PRIx64, fixed_addr);
++      if (!util_vma_heap_alloc_addr(&dev->replay_heap, fixed_addr, size_B))
++         return vk_errorf(log_obj, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
++                          "Replay address collision: 0x%" PRIx64, fixed_addr);
++      *addr_out = fixed_addr;
++      return VK_SUCCESS;
++   }
++
++   struct util_vma_heap *heap =
++      (flags & NVKMD_VA_REPLAY) ? &dev->replay_heap : &dev->heap;
++   *addr_out = util_vma_heap_alloc(heap, size_B, align_B);
++   if (*addr_out == 0)
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "Failed to allocate virtual address range");
++   return VK_SUCCESS;
++}
++
++static void
++free_heap_addr(struct nvkmd_xnu_dev *dev, enum nvkmd_va_flags flags,
++               uint64_t addr, uint64_t size_B)
++{
++   simple_mtx_lock(&dev->heap_mutex);
++   util_vma_heap_free((flags & NVKMD_VA_REPLAY) ? &dev->replay_heap
++                                                : &dev->heap, addr, size_B);
++   simple_mtx_unlock(&dev->heap_mutex);
++}
++
++/* Remove [va, va+range) from the translation table, splitting bindings that
++ * straddle the edges.  Caller holds bind_mutex. */
++void
++nvkmd_xnu_va_unbind_locked(struct nvkmd_xnu_dev *dev, uint64_t va,
++                           uint64_t range_B)
++{
++   const uint64_t end = va + range_B;
++   for (uint32_t i = 0; i < dev->bind_count;) {
++      struct nvkmd_xnu_binding b = dev->binds[i];
++      const uint64_t b_end = b.va + b.range_B;
++      if (b_end <= va || b.va >= end) {
++         i++;
++         continue;
++      }
++
++      /* Drop it, then re-add any surviving head/tail pieces. */
++      dev->binds[i] = dev->binds[--dev->bind_count];
++      if (b.va < va)
++         nvkmd_xnu_va_bind_locked(dev, b.va, va - b.va, b.mem, b.mem_offset_B);
++      if (b_end > end)
++         nvkmd_xnu_va_bind_locked(dev, end, b_end - end, b.mem,
++                                  b.mem_offset_B + (end - b.va));
++      /* Pieces were appended past i, so re-examining index i is safe. */
++   }
++}
++
++VkResult
++nvkmd_xnu_va_bind_locked(struct nvkmd_xnu_dev *dev, uint64_t va,
++                         uint64_t range_B, struct nvkmd_xnu_mem *mem,
++                         uint64_t mem_offset_B)
++{
++   assert(mem_offset_B + range_B <= mem->host_size_B);
++
++   if (dev->bind_count == dev->bind_cap) {
++      const uint32_t cap = MAX2(64, dev->bind_cap * 2);
++      void *n = realloc(dev->binds, cap * sizeof(*dev->binds));
++      if (n == NULL)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      dev->binds = n;
++      dev->bind_cap = cap;
++   }
++   dev->binds[dev->bind_count++] = (struct nvkmd_xnu_binding) {
++      .va = va, .range_B = range_B, .mem = mem, .mem_offset_B = mem_offset_B,
++   };
++   return VK_SUCCESS;
++}
++
++VkResult
++nvkmd_xnu_alloc_va(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
++                   enum nvkmd_va_flags flags, uint8_t pte_kind,
++                   uint64_t size_B, uint64_t align_B, uint64_t fixed_addr,
++                   struct nvkmd_va **va_out)
++{
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_dev);
++
++   struct nvkmd_xnu_va *va = CALLOC_STRUCT(nvkmd_xnu_va);
++   if (va == NULL)
++      return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   const uint32_t min_align_B = _dev->pdev->bind_align_B;
++   size_B = align64(size_B, min_align_B);
++   assert(util_is_power_of_two_or_zero64(align_B));
++   align_B = MAX2(align_B, min_align_B);
++   assert((fixed_addr == 0) == !(flags & NVKMD_VA_ALLOC_FIXED));
++
++   simple_mtx_lock(&dev->heap_mutex);
++   VkResult result = alloc_heap_addr_locked(dev, log_obj, flags, size_B,
++                                            align_B, fixed_addr,
++                                            &va->base.addr);
++   simple_mtx_unlock(&dev->heap_mutex);
++   if (result != VK_SUCCESS) {
++      FREE(va);
++      return result;
++   }
++
++   /* Sparse VAs read as zero / drop writes on hardware; the mock simply
++    * leaves them untranslated. */
++
++   va->base.ops = &nvkmd_xnu_va_ops;
++   va->base.dev = &dev->base;
++   va->base.flags = flags;
++   va->base.pte_kind = pte_kind;
++   va->base.size_B = size_B;
++
++   *va_out = &va->base;
++   return VK_SUCCESS;
++}
++
++static void
++nvkmd_xnu_va_free(struct nvkmd_va *_va)
++{
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_va->dev);
++   struct nvkmd_xnu_va *va = nvkmd_xnu_va(_va);
++
++   simple_mtx_lock(&dev->bind_mutex);
++   nvkmd_xnu_va_unbind_locked(dev, va->base.addr, va->base.size_B);
++   simple_mtx_unlock(&dev->bind_mutex);
++
++   free_heap_addr(dev, va->base.flags, va->base.addr, va->base.size_B);
++   FREE(va);
++}
++
++static VkResult
++nvkmd_xnu_va_bind_mem(struct nvkmd_va *_va, struct vk_object_base *log_obj,
++                      uint64_t va_offset_B, struct nvkmd_mem *_mem,
++                      uint64_t mem_offset_B, uint64_t range_B)
++{
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_va->dev);
++   assert(_mem->dev == _va->dev);
++
++   simple_mtx_lock(&dev->bind_mutex);
++   /* VM_BIND MAP semantics: the new mapping replaces whatever was there. */
++   nvkmd_xnu_va_unbind_locked(dev, _va->addr + va_offset_B, range_B);
++   VkResult result = nvkmd_xnu_va_bind_locked(dev, _va->addr + va_offset_B,
++                                              range_B, nvkmd_xnu_mem(_mem),
++                                              mem_offset_B);
++   simple_mtx_unlock(&dev->bind_mutex);
++
++   if (result != VK_SUCCESS)
++      return vk_error(log_obj, result);
++   return VK_SUCCESS;
++}
++
++static VkResult
++nvkmd_xnu_va_unbind(struct nvkmd_va *_va, struct vk_object_base *log_obj,
++                    uint64_t va_offset_B, uint64_t range_B)
++{
++   struct nvkmd_xnu_dev *dev = nvkmd_xnu_dev(_va->dev);
++
++   simple_mtx_lock(&dev->bind_mutex);
++   nvkmd_xnu_va_unbind_locked(dev, _va->addr + va_offset_B, range_B);
++   simple_mtx_unlock(&dev->bind_mutex);
++   return VK_SUCCESS;
++}
++
++const struct nvkmd_va_ops nvkmd_xnu_va_ops = {
++   .free = nvkmd_xnu_va_free,
++   .bind_mem = nvkmd_xnu_va_bind_mem,
++   .unbind = nvkmd_xnu_va_unbind,
++};
+-- 
+2.39.5 (Apple Git-154)
+

@@ -1,0 +1,28 @@
+From 3903d8a245b9d5f6d5748b3cbdc9fdc43cef8f10 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Sat, 5 Dec 2026 23:37:27 +0800
+Subject: [PATCH 18/24] nvk/xnu: resident window opt-in (NVK_XNU_RESIDENT=1)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+index 7285273..86969dd 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_dev.c
+@@ -34,7 +34,9 @@ nvkmd_xnu_create_dev(struct nvkmd_pdev *_pdev,
+    dev->conn = pdev->conn;
+    dev->session_open = false;
+    dev->qmd_ext = pdev->qmd_ext;
+-   dev->resident = debug_get_bool_option("NVK_XNU_RESIDENT", true);
++   /* Opt-in: after PascalPost 0.35 copies are cheap and the resident cache
++    * only pays off for buffers reused across many submits. */
++   dev->resident = debug_get_bool_option("NVK_XNU_RESIDENT", false);
+    nvkmd_xnu_resident_drop(dev); /* allocator starts at PP_ALLOC_START */
+    const char *dump_dir = debug_get_option("NVK_XNU_DUMP_JOBS", NULL);
+    if (dump_dir != NULL && dump_dir[0] != '\0')
+-- 
+2.39.5 (Apple Git-154)
+

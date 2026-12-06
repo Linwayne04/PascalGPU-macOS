@@ -1,0 +1,249 @@
+From 00e6dfa7f22b1a7e141112b41845a722073c241f Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 2 Nov 2026 01:17:32 +0800
+Subject: [PATCH 03/24] =?UTF-8?q?nvk:=20build=20on=20macOS=20=E2=80=94=20w?=
+ =?UTF-8?q?insys=20include=20for=20drf.h,=20DRM-format-modifier=20guards?=
+ =?UTF-8?q?=20(same=20condition=20as=20vk=5Fimage.h),=20Mach-O=20driver=20?=
+ =?UTF-8?q?identity=20via=20disk=5Fcache=20fallback,=20exact=20-U=20list?=
+ =?UTF-8?q?=20for=20weak=20entrypoints;=20nvkmd/xnu=20sync=20feature=20rul?=
+ =?UTF-8?q?es?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ src/nouveau/vulkan/meson.build                | 22 +++++++++++-
+ src/nouveau/vulkan/nvk_darwin_weak_syms.py    | 36 +++++++++++++++++++
+ src/nouveau/vulkan/nvk_image.c                | 13 +++++++
+ src/nouveau/vulkan/nvk_instance.c             | 15 ++++++++
+ src/nouveau/vulkan/nvk_physical_device.c      |  3 +-
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c |  6 ++--
+ 6 files changed, 91 insertions(+), 4 deletions(-)
+ create mode 100644 src/nouveau/vulkan/nvk_darwin_weak_syms.py
+
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+index 552db76..199c18a 100644
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -149,6 +149,8 @@ if host_machine.system() != 'darwin'
+ else
+   # nvkmd/xnu talks to PascalGPU.kext through IOKit user clients.
+   nvk_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
++  # drf.h (register-field macros) lives in winsys/ but is header-only.
++  nvk_deps += declare_dependency(include_directories : include_directories('../winsys'))
+ endif
+ 
+ if with_platform_android
+@@ -177,10 +179,28 @@ libnvk = static_library(
+   gnu_symbol_visibility : 'hidden',
+ )
+ 
++nvk_link_args = [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections]
++nvk_link_depends = []
++if host_machine.system() == 'darwin'
++  # ld64 rejects undefined weak entrypoints; allow exactly those (see script).
++  nvk_weak_rsp = custom_target(
++    'nvk_darwin_weak_syms',
++    input : ['nvk_darwin_weak_syms.py', nvk_entrypoints[0],
++             vk_common_entrypoints[0], vk_cmd_enqueue_entrypoints[0],
++             wsi_entrypoints[0]],
++    output : 'nvk_darwin_weak_syms.rsp',
++    command : [prog_python, '@INPUT0@', '@OUTPUT@', '@INPUT1@', '@INPUT2@',
++               '@INPUT3@', '@INPUT4@'],
++  )
++  nvk_link_args += '@' + nvk_weak_rsp.full_path()
++  nvk_link_depends += nvk_weak_rsp
++endif
++
+ libvulkan_nouveau = shared_library(
+   'vulkan_nouveau',
+   link_whole : [libnvk],
+-  link_args: [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
++  link_args: nvk_link_args,
++  link_depends: nvk_link_depends,
+   gnu_symbol_visibility : 'hidden',
+   install : true,
+ )
+diff --git a/src/nouveau/vulkan/nvk_darwin_weak_syms.py b/src/nouveau/vulkan/nvk_darwin_weak_syms.py
+new file mode 100644
+index 0000000..5bcc982
+--- /dev/null
++++ b/src/nouveau/vulkan/nvk_darwin_weak_syms.py
+@@ -0,0 +1,36 @@
++# Copyright © 2026 Project HybridGPU
++# SPDX-License-Identifier: MIT
++#
++# On ELF, entrypoints declared VK_ENTRY_WEAK that NVK does not implement are
++# undefined weak references and resolve to NULL at link time, which the
++# Vulkan runtime treats as "not supported".  ld64 (Mach-O) instead rejects
++# undefined weak references unless each one is explicitly allowed with -U;
++# dyld then binds the weak import to NULL at load time, giving the same
++# semantics.  Applies to every generated entrypoint header linked into the
++# driver (NVK, vk_common, vk_cmd_enqueue, wsi_common).  This script emits a clang response file containing exactly one
++# "-Wl,-U,_<name>" per weak entrypoint declaration, so any OTHER missing
++# symbol still fails the link.
++
++import re
++import sys
++
++def main(out, headers):
++    names = set()
++    pat = re.compile(r'VKAPI_CALL\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(')
++    for header in headers:
++        found = 0
++        with open(header) as f:
++            for line in f:
++                if 'VK_ENTRY_WEAK' in line:
++                    m = pat.search(line)
++                    if m:
++                        names.add(m.group(1))
++                        found += 1
++        if not found:
++            sys.exit('no VK_ENTRY_WEAK declarations found in ' + header)
++    with open(out, 'w') as f:
++        for n in sorted(names):
++            f.write('-Wl,-U,_%s\n' % n)
++
++if __name__ == '__main__':
++    main(sys.argv[1], sys.argv[2:])
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index b1eadea..58fc688 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -2,6 +2,10 @@
+  * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
+  * SPDX-License-Identifier: MIT
+  */
++#include "util/detect_os.h"
++/* vk_image::drm_format_mod exists only on these OSes (vk_image.h). */
++#define NVK_HAS_DRM_FORMAT_MOD (DETECT_OS_LINUX || DETECT_OS_BSD)
++
+ #include "nvk_image.h"
+ 
+ #include "nvk_device.h"
+@@ -821,6 +825,7 @@ nvk_image_init(struct nvk_device *dev,
+ 
+    uint32_t explicit_row_stride_B = 0;
+ 
++#if NVK_HAS_DRM_FORMAT_MOD
+    /* This section is removed by the optimizer for non-ANDROID builds */
+    if (vk_image_is_android_native_buffer(&image->vk)) {
+       VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
+@@ -834,6 +839,8 @@ nvk_image_init(struct nvk_device *dev,
+       explicit_row_stride_B = eci.pPlaneLayouts[0].rowPitch;
+    }
+ 
++#endif /* NVK_HAS_DRM_FORMAT_MOD */
++
+    uint32_t max_alignment_B = 0;
+    const VkImageAlignmentControlCreateInfoMESA *alignment =
+       vk_find_struct_const(pCreateInfo->pNext,
+@@ -843,6 +850,7 @@ nvk_image_init(struct nvk_device *dev,
+       max_alignment_B = alignment->maximumRequestedAlignment;
+    }
+ 
++#if NVK_HAS_DRM_FORMAT_MOD
+    if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+       /* Modifiers are not supported with YCbCr */
+       assert(image->plane_count == 1);
+@@ -898,6 +906,7 @@ nvk_image_init(struct nvk_device *dev,
+                              "Invalid image creation parameters");
+       }
+    }
++#endif /* NVK_HAS_DRM_FORMAT_MOD */
+ 
+    /* The video decode engine needs the block size to be the same across chroma
+     * and luma planes, so in order to work around this limitation we gather all
+@@ -925,7 +934,11 @@ nvk_image_init(struct nvk_device *dev,
+       nil_info[plane] = (struct nil_image_init_info) {
+          .dim = vk_image_type_to_nil_dim(image->vk.image_type),
+          .format = nil_format(nvk_format_to_pipe_format(format)),
++#if NVK_HAS_DRM_FORMAT_MOD
+          .modifier = image->vk.drm_format_mod,
++#else
++         .modifier = DRM_FORMAT_MOD_INVALID,
++#endif
+          .extent_px = {
+             .width = image->vk.extent.width / width_scale,
+             .height = image->vk.extent.height / height_scale,
+diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
+index f5e6a6e..e493829 100644
+--- a/src/nouveau/vulkan/nvk_instance.c
++++ b/src/nouveau/vulkan/nvk_instance.c
+@@ -10,6 +10,7 @@
+ #include "vulkan/wsi/wsi_common.h"
+ 
+ #include "util/build_id.h"
++#include "util/disk_cache.h"
+ #include "util/detect_os.h"
+ #include "util/driconf.h"
+ #include "util/mesa-sha1.h"
+@@ -168,6 +169,19 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+ #endif
+    instance->vk.physical_devices.destroy = nvk_physical_device_destroy;
+ 
++#if DETECT_OS_APPLE
++   /* Mach-O has no ELF build-id.  Use the same fallback the shader disk
++    * cache uses on non-ELF platforms (dladdr + library timestamp). */
++   struct mesa_sha1 id_ctx;
++   _mesa_sha1_init(&id_ctx);
++   if (!disk_cache_get_function_identifier(nvk_CreateInstance, &id_ctx)) {
++      result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
++                         "Failed to identify the driver binary");
++      goto fail_init;
++   }
++   STATIC_ASSERT(sizeof(instance->driver_build_sha) == SHA1_DIGEST_LENGTH);
++   _mesa_sha1_final(&id_ctx, instance->driver_build_sha);
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(nvk_CreateInstance);
+    if (!note) {
+@@ -185,6 +199,7 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+ 
+    STATIC_ASSERT(sizeof(instance->driver_build_sha) == SHA1_DIGEST_LENGTH);
+    memcpy(instance->driver_build_sha, build_id_data(note), SHA1_DIGEST_LENGTH);
++#endif
+ 
+    *pInstance = nvk_instance_to_handle(instance);
+    return VK_SUCCESS;
+diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+index fbb2b84..70cff49 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -235,7 +235,8 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+       .EXT_display_control = true,
+ #endif
+-      .EXT_image_drm_format_modifier = has_tiled_bos,
++      .EXT_image_drm_format_modifier = has_tiled_bos &&
++                                       (DETECT_OS_LINUX || DETECT_OS_BSD),
+       .EXT_dynamic_rendering_unused_attachments = true,
+       .EXT_extended_dynamic_state = true,
+       .EXT_extended_dynamic_state2 = true,
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c
+index ba2c896..4b4a115 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_sync.c
+@@ -149,15 +149,17 @@ xnu_sync_wait_many(struct vk_device *device, uint32_t wait_count,
+    return result;
+ }
+ 
++/* Feature rules: vk_sync.c vk_sync_type_validate() — GPU_MULTI_WAIT and
++ * CPU_RESET are only legal on BINARY types. */
+ #define XNU_SYNC_COMMON_FEATURES \
+-   (VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_GPU_MULTI_WAIT | \
++   (VK_SYNC_FEATURE_GPU_WAIT | \
+     VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL | \
+     VK_SYNC_FEATURE_WAIT_ANY | VK_SYNC_FEATURE_WAIT_PENDING)
+ 
+ const struct vk_sync_type nvkmd_xnu_binary_sync_type = {
+    .size = sizeof(struct nvkmd_xnu_sync),
+    .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_CPU_RESET |
+-               XNU_SYNC_COMMON_FEATURES,
++               VK_SYNC_FEATURE_GPU_MULTI_WAIT | XNU_SYNC_COMMON_FEATURES,
+    .init = xnu_sync_init,
+    .finish = xnu_sync_finish,
+    .signal = xnu_sync_signal,
+-- 
+2.39.5 (Apple Git-154)
+

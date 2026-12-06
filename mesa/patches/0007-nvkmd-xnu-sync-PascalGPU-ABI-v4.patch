@@ -1,0 +1,67 @@
+From 259fe92d15874c776bf3a1cc9ea431783dcca290 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 2 Nov 2026 04:53:31 +0800
+Subject: [PATCH 07/24] nvkmd/xnu: sync PascalGPU ABI v4
+
+---
+ src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h | 32 +++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+index 4008d9a..62c74b7 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
++++ b/src/nouveau/vulkan/nvkmd/xnu/pascalgpu_abi.h
+@@ -29,7 +29,7 @@
+ #define PG_STATIC_ASSERT(c, m) _Static_assert(c, m)
+ #endif
+ 
+-#define PASCALGPU_ABI_VERSION 3u   /* v2: PG_SEL_PEEK, v3: PG_SEL_ACPI_ROM */
++#define PASCALGPU_ABI_VERSION 4u   /* v2: PEEK, v3: ACPI_ROM, v4: W1 */
+ #define PASCALGPU_SERVICE_CLASS "org_hybridgpu_PascalGPU"
+ 
+ enum pg_selector {
+@@ -48,6 +48,7 @@ enum pg_selector {
+    PG_SEL_GPU_TIMESTAMP  = 12, /* PTIMER */
+    PG_SEL_PEEK           = 13, /* v2: read-only BAR0 dwords (allowlisted) */
+    PG_SEL_ACPI_ROM       = 14, /* v3: VBIOS bytes via ACPI _ROM (no GPU access) */
++   PG_SEL_W1             = 15, /* v4: devinit via VBIOS PMU app (WRITES the GPU) */
+    PG_SEL_COUNT
+ };
+ 
+@@ -194,4 +195,33 @@ PG_STATIC_ASSERT(sizeof(struct pg_sync_wait_in) == 16 + PG_MAX_SYNCS * 16,
+  * kIOReturnUnsupported if the device has no _ROM.  Administrator only. */
+ #define PG_ACPI_ROM_MAX 4096
+ 
++/* ---- W1 (v4): devinit -----------------------------------------------------
++ * scalar in[0] = mode: PG_W1_DRY_RUN (journal only) or PG_W1_EXECUTE
++ * scalar in[1] = PG_W1_MAGIC (guards against accidental calls)
++ * struct out   = struct pg_w1_result
++ * The kext refuses unless: VBIOS (via ACPI _ROM) matches the simulator-validated
++ * image (length + FNV-1a 64), a dry run succeeded earlier in this boot, and W1
++ * has not executed yet in this boot.  Administrator only. */
++#define PG_W1_DRY_RUN 0u
++#define PG_W1_EXECUTE 1u
++#define PG_W1_MAGIC   0x57314445u   /* "W1DE" */
++#define PG_W1_JOURNAL 64
++struct pg_w1_result {
++   int32_t  status;            /* enum w1_status (pascal_w1.h); <0 = kext refusal */
++   int32_t  step;
++   uint32_t writes;
++   uint32_t exec_ms;
++   uint32_t pmu_mbox0_final;
++   uint32_t devinit_done_reg;
++   uint32_t vidmem_reg;
++   uint32_t pmu_cpuctl;
++   uint32_t tables_dmem;
++   uint32_t scripts_dmem;
++   uint32_t journal_n;
++   uint32_t vbios_size;
++   uint64_t vbios_fnv;
++   uint32_t journal[PG_W1_JOURNAL][2];   /* ring of the last writes: reg, value */
++};
++PG_STATIC_ASSERT(sizeof(struct pg_w1_result) == 56 + PG_W1_JOURNAL * 8, "pg_w1_result layout");
++
+ #endif /* PASCALGPU_ABI_H */
+-- 
+2.39.5 (Apple Git-154)
+
