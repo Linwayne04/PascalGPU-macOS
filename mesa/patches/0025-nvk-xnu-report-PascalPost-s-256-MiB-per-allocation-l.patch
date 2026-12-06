@@ -1,0 +1,72 @@
+From dd600a4388dcf0d20ac02fce2ff6493fd51db2ff Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 7 Dec 2026 04:41:30 +0800
+Subject: [PATCH] nvk/xnu: report PascalPost's 256 MiB per-allocation limit
+
+PascalPost caps one native BO at 256 MiB. Clamp maxMemoryAllocationSize and
+maxBufferSize to it so applications (llama.cpp) split large buffers instead
+of failing with VK_ERROR_OUT_OF_DEVICE_MEMORY.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/nouveau/vulkan/nvk_physical_device.c      | 10 ++++++++++
+ src/nouveau/vulkan/nvkmd/nvkmd.h              |  4 ++++
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c |  9 +++++++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+index 38b96de..0703c69 100644
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -1395,6 +1395,16 @@ nvk_create_physical_device_for_nvkmd(struct vk_instance *_instance,
+ 
+    struct vk_properties properties;
+    nvk_get_device_properties(instance, &nvkmd->dev_info, &properties);
++#if DETECT_OS_APPLE
++   /* Report the kernel's per-allocation limit so applications split large
++    * buffers themselves instead of failing with OUT_OF_DEVICE_MEMORY. */
++   const uint64_t xnu_max_alloc_B = nvkmd_xnu_pdev_max_alloc_B(nvkmd);
++   if (xnu_max_alloc_B) {
++      properties.maxMemoryAllocationSize =
++         MIN2(properties.maxMemoryAllocationSize, xnu_max_alloc_B);
++      properties.maxBufferSize = MIN2(properties.maxBufferSize, xnu_max_alloc_B);
++   }
++#endif
+ 
+    if (nvkmd->drm.render_dev) {
+       properties.drmHasRender = true;
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index 86c75cb..6f703ca 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -394,6 +394,10 @@ nvkmd_try_create_pdev_for_xnu(struct vk_object_base *log_obj,
+  * Native pushbuffer submission (PascalPost >= 0.40) binds cbufs itself. */
+ bool nvkmd_xnu_pdev_needs_no_cbuf(const struct nvkmd_pdev *pdev);
+ 
++/* macOS: largest single allocation the kernel accepts (PascalPost caps one
++ * native BO at 256 MiB), or 0 when the backend imposes no limit. */
++uint64_t nvkmd_xnu_pdev_max_alloc_B(const struct nvkmd_pdev *pdev);
++
+ static inline void
+ nvkmd_pdev_destroy(struct nvkmd_pdev *pdev)
+ {
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+index 46e51be..1ac73c4 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+@@ -285,3 +285,12 @@ nvkmd_xnu_pdev_needs_no_cbuf(const struct nvkmd_pdev *_pdev)
+       container_of(_pdev, const struct nvkmd_xnu_pdev, base);
+    return !pdev->native;
+ }
++
++uint64_t
++nvkmd_xnu_pdev_max_alloc_B(const struct nvkmd_pdev *_pdev)
++{
++   const struct nvkmd_xnu_pdev *pdev =
++      container_of(_pdev, const struct nvkmd_xnu_pdev, base);
++   /* PascalPost kNvBoMax: one native BO is at most 256 MiB. */
++   return pdev->native ? (256ull << 20) : 0;
++}
+-- 
+2.39.5 (Apple Git-154)
+

@@ -43,7 +43,7 @@
 | 視窗輸出 | ✅ | `VK_EXT_metal_surface`：GTX 繪圖，畫面複製到 Intel GPU 的 `CAMetalLayer` 顯示（vkcube 可正常轉動） |
 | 多程式同時使用 | ✅ | 兩個 vkcube 同時執行；提交 round trip 約 30 µs（單程式）、約 160 µs（多程式並行） |
 | 開機自動初始化 | ✅ | LaunchDaemon 在開機時執行 `kextdev ready`，並有 panic 防護 |
-| llama.cpp（Vulkan 後端） | ⚠️ | `llama-bench` 可跑，`llama-completion` 目前會因配置上限失敗（見下方實測） |
+| llama.cpp（Vulkan 後端） | ✅ | 推論結果與 CPU 逐字相同；但速度比 CPU 慢（見下方實測），context 需 ≤ 約 2048 |
 | 單次配置超過 256 MiB、每程式超過 1 GiB | ❌ | kext 的限制 |
 | 調頻（核心時脈高於開機的 607 MHz） | ❌ | 需要 NVIDIA 簽章的 PMU 韌體，目前無解 |
 | Metal / OpenGL / OpenCL / 桌面加速 | ❌ | 見[未來開發](#未來開發) |
@@ -51,11 +51,11 @@
 
 ### 實測：llama.cpp
 
-模型：Qwen2.5-0.5B-Instruct Q4_K_M。`llama-bench` 需設定 `GGML_VK_FORCE_MAX_ALLOCATION_SIZE=268435456`。
+模型：Qwen2.5-0.5B-Instruct Q4_K_M，greedy 解碼下 GPU 與 CPU 輸出逐字相同。
 
 | 後端 | pp128（tokens/s） | tg32（tokens/s） |
 |---|---|---|
-| GTX 1050（Vulkan，全部 offload） | 15.3 | 3.1 |
+| GTX 1050（Vulkan，全部 offload） | 16.5 | 4.1 |
 | i7-8750H CPU | 16.0 | 約 40 |
 
 **結論：目前跑 LLM 比 CPU 慢很多。** 主要原因有兩個：
@@ -192,8 +192,10 @@ tests/build.sh && tests/nvpush_test && tests/nvmulti_test
 用 `-DGGML_VULKAN=ON -DGGML_METAL=OFF` 編譯。如果沒有 `glslc`，可以用 `tools/glslc-wrap`（以 glslangValidator 包裝，用 `GLSLANG` 指定路徑）。執行：
 
 ```bash
-GGML_VK_FORCE_MAX_ALLOCATION_SIZE=268435456 llama-bench -m model.gguf -ngl 99
+llama-completion -m model.gguf -ngl 99 -c 2048 -p "Hello"
 ```
+
+`-c 2048`：預設的 32K context 會讓 compute buffer 超過 kext 單次 256 MiB 的上限。Mesa 補丁 0025 會回報這個上限，ggml 會自動切分權重，所以權重本身不受影響。
 
 ---
 
@@ -202,7 +204,7 @@ GGML_VK_FORCE_MAX_ALLOCATION_SIZE=268435456 llama-bench -m model.gguf -ngl 99
 ```
 kext/PascalPost/     kernel 驅動原始碼、建置腳本、Nouveau/NAK 產生的表格（gen/）
 firmware/            韌體 SHA-256 清單、WPR 產生器、安裝腳本（不含任何韌體）
-mesa/patches/        Mesa 25.2.8 的 24 個補丁（nvkmd/xnu 後端、macOS 建置、Metal WSI）
+mesa/patches/        Mesa 25.2.8 的 25 個補丁（nvkmd/xnu 後端、macOS 建置、Metal WSI）
 mesa/build-mesa.sh   套用補丁並建置 NVK
 tools/               kextdev、EFI 部署、開機初始化、Vulkan 安裝、glslc 包裝器
 userspace/           pascalpostctl（初始化控制）、vkprobe / vkcube-host（測試程式）
@@ -217,9 +219,7 @@ tests/               nvpush_test、nvmulti_test
 
 依優先順序：
 
-1. **讓 llama.cpp 實際可用**：
-   - 放寬 256 MiB / 1 GiB 的配置上限；
-   - Mesa 已經改成回報 256 MiB 的單次上限，讓應用程式自己切分。
+1. **放寬配置上限**：256 MiB / 1 GiB 限制了 context 長度與模型大小。
 2. **效能**：
    - BO 放到 VRAM，需要 BAR1 對應與 copy engine 上傳；
    - 降低 state restore 與提交的成本。
