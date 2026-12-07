@@ -1,14 +1,14 @@
 #!/bin/bash
-# Build PascalPost.kext (0.42, multi-client native Vulkan transport).
-# Usage: kext/PascalPost/build.sh <linux-firmware root>
+# Build PascalGPU.kext (0.43, multi-client native Vulkan transport; formerly PascalPost).
+# Usage: kext/PascalGPU/build.sh <linux-firmware root>
 #   The linux-firmware checkout provides NVIDIA's GP10x firmware; nothing from
 #   it is stored in this repository. Every file is SHA-256 checked first.
-# Output: kext/PascalPost/out/PascalPost.kext
+# Output: kext/PascalGPU/out/PascalGPU.kext
 set -euo pipefail
 SRC=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$SRC/../.." && pwd)
 FW=${1:?usage: build.sh <linux-firmware root>}
-OUT="$SRC/out"; NAME=PascalPost
+OUT="$SRC/out"; NAME=PascalGPU
 MAN="$ROOT/firmware/SHA256_01.txt"
 mkdir -p "$OUT"
 
@@ -62,7 +62,7 @@ PY
 python3 -I "$SRC/gen/gen_gr_sw.py" "$FW" "$OUT/gr_sw_01.h"
 cp "$SRC"/gen/*.h "$OUT/"
 
-xcrun clang++ "${CFLAGS[@]}" -I"$OUT" -I"$SRC" -c "$SRC/${NAME}_42.cpp" -o "$OUT/$NAME.o"
+xcrun clang++ "${CFLAGS[@]}" -I"$OUT" -I"$SRC" -c "$SRC/${NAME}.cpp" -o "$OUT/$NAME.o"
 K="$OUT/$NAME.kext"
 rm -rf "$K"; mkdir -p "$K/Contents/MacOS"
 xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib \

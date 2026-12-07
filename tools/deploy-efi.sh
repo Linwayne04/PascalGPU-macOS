@@ -1,11 +1,11 @@
 #!/bin/bash
-# Stage PascalPost.kext into the OpenCore EFI of the boot disk for the next boot.
+# Stage PascalGPU.kext into the OpenCore EFI of the boot disk for the next boot.
 # Fail-closed: the kext binary must match the SHA-256 recorded by install-tools.sh.
-# Backs up config.plist and any previous PascalPost.kext under /var/db/pascalgpu-efi-backups.
+# Backs up config.plist and any previous PascalGPU.kext under /var/db/pascalgpu-efi-backups.
 set -eu
 H=/Library/PrivilegedHelperTools/PascalGPU
-K="$H/PascalPost.kext"; BIN="$K/Contents/MacOS/PascalPost"
-EXPECT=$(/bin/cat "$H/PascalPost.kext.sha256")
+K="$H/PascalGPU.kext"; BIN="$K/Contents/MacOS/PascalGPU"
+EXPECT=$(/bin/cat "$H/PascalGPU.kext.sha256")
 [ -f "$BIN" ] || { echo missing-kext >&2; exit 2; }
 HASH=$(/usr/bin/openssl dgst -sha256 "$BIN" | /usr/bin/awk '{print $NF}')
 [ -n "$EXPECT" ] && [ "$HASH" = "$EXPECT" ] || { echo kext-hash-mismatch >&2; exit 3; }
@@ -27,13 +27,16 @@ import plistlib, sys
 p = sys.argv[1]
 with open(p, 'rb') as f: d = plistlib.load(f)
 add = d.setdefault('Kernel', {}).setdefault('Add', [])
-entry = {'Arch': 'x86_64', 'BundlePath': 'PascalPost.kext', 'Comment': 'PascalGPU 0.42 (GTX 1050 Vulkan; kext PascalPost)',
-         'Enabled': True, 'ExecutablePath': 'Contents/MacOS/PascalPost', 'MaxKernel': '', 'MinKernel': '',
+# PascalPost.kext (the pre-0.43 name) drives the same GPU: never enable both.
+for x in add:
+    if x.get('BundlePath') == 'PascalPost.kext': x['Enabled'] = False
+entry = {'Arch': 'x86_64', 'BundlePath': 'PascalGPU.kext', 'Comment': 'PascalGPU 0.43 (GTX 1050 Vulkan)',
+         'Enabled': True, 'ExecutablePath': 'Contents/MacOS/PascalGPU', 'MaxKernel': '', 'MinKernel': '',
          'PlistPath': 'Contents/Info.plist'}
-add[:] = [x for x in add if x.get('BundlePath') != 'PascalPost.kext'] + [entry]
+add[:] = [x for x in add if x.get('BundlePath') != 'PascalGPU.kext'] + [entry]
 with open(p, 'wb') as f: plistlib.dump(d, f, fmt=plistlib.FMT_XML, sort_keys=False)
 PY
 /usr/bin/plutil -lint "$CFG" >/dev/null
-[ -d "$EFI/EFI/OC/Kexts/PascalPost.kext" ] && /bin/mv "$EFI/EFI/OC/Kexts/PascalPost.kext" "$BACK/PascalPost.kext.previous" || true
-/bin/cp -pR "$K" "$EFI/EFI/OC/Kexts/PascalPost.kext"; /bin/sync
+[ -d "$EFI/EFI/OC/Kexts/PascalGPU.kext" ] && /bin/mv "$EFI/EFI/OC/Kexts/PascalGPU.kext" "$BACK/PascalGPU.kext.previous" || true
+/bin/cp -pR "$K" "$EFI/EFI/OC/Kexts/PascalGPU.kext"; /bin/sync
 echo "staged for next boot; backup in $BACK"

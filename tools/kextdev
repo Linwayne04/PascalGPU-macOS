@@ -1,5 +1,5 @@
 #!/bin/bash
-# kextdev - fixed privileged operations for PascalGPU (kernel service class: PascalPost).
+# kextdev - fixed privileged operations for PascalGPU.
 # Installed root:wheel 0755 at /usr/local/sbin/kextdev by tools/install-tools.sh.
 # Arguments are only matched against fixed words; nothing is passed to a shell.
 set -euo pipefail
@@ -8,8 +8,8 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 unset IFS BASH_ENV ENV CDPATH
 
 readonly H=/Library/PrivilegedHelperTools/PascalGPU
-readonly PPCTL="$H/pascalpostctl"
-readonly BUNDLE=it.xps9560.PascalPost
+readonly PPCTL="$H/pascalgpuctl"
+readonly BUNDLE=org.pascalgpu.PascalGPU
 readonly LOG=/var/log/kextdev.log
 
 die() { echo "kextdev: $*" >&2; exit 2; }
@@ -24,13 +24,13 @@ run() { trusted "$1"; echo "$(date '+%F %T') uid=${SUDO_UID:-?} $*" >> "$LOG"; "
 usage() {
   cat <<'U'
 usage: sudo kextdev <command>
-  status      kext load state + PascalPost status (read-only)
+  status      kext load state + PascalGPU status (read-only)
   ready       reset -> firmware -> scrub -> WPR -> ACR (GPU ready for Vulkan)
   reset       GPU reset only
   telemetry   read-only temperature / timer registers
   cp-status | cp-close
-  install     stage the installed PascalPost.kext (hash-pinned) into OpenCore EFI for next boot
-  unload      kmutil unload PascalPost
+  install     stage the installed PascalGPU.kext (hash-pinned) into OpenCore EFI for next boot
+  unload      kmutil unload PascalGPU
   reboot      restart now
 U
 }

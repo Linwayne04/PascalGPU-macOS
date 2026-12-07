@@ -10,7 +10,7 @@
 |---|---|
 | 測試機 | Lenovo IdeaPad 330-17ICH（i7-8750H、Intel UHD 630 負責顯示、GTX 1050 Mobile 4 GB `10de:1c8d`） |
 | 系統 | macOS Tahoe 26.7.3（x86_64 Hackintosh，OpenCore） |
-| 目前版本 | kext 0.42（多程式共用）＋ Mesa 25.2.8 NVK |
+| 目前版本 | kext 0.43（多程式共用）＋ Mesa 25.2.8 NVK |
 
 > ⚠️ **這不是 Metal 驅動。** GTX 1050 不會出現在 `MTLCopyAllDevices()`，macOS 桌面、Safari、一般 App 與遊戲都不會用到它。只有使用 Vulkan 的程式（或透過 MoltenVK 以外的 Vulkan 路徑）能用它。
 >
@@ -76,12 +76,12 @@ flowchart TD
     NVK["Mesa NVK + NAK shader compiler<br/>libvulkan_nouveau.dylib"]
     KMD["nvkmd/xnu 後端（mesa/patches）<br/>BO · VM bind · push 提交 · fence 等待"]
     WSI["WSI: VK_EXT_metal_surface"]
-    CTL["pascalpostctl · kextdev<br/>開機: gpu-autoinit (LaunchDaemon)"]
+    CTL["pascalgpuctl · kextdev<br/>開機: gpu-autoinit (LaunchDaemon)"]
     FW["linux-firmware（使用者自備）<br/>/usr/local/share/pascalgpu/firmware"]
   end
   subgraph KERNEL["Kernel"]
-    UC["PascalPostUserClient<br/>IOKit selectors 0–16"]
-    PP["PascalPost.kext<br/>每個 client 獨立 page table · 共用 GR channel<br/>hold / continuation 排程 · state restore"]
+    UC["PascalGPUUserClient<br/>IOKit selectors 0–16"]
+    PP["PascalGPU.kext<br/>每個 client 獨立 page table · 共用 GR channel<br/>hold / continuation 排程 · state restore"]
   end
   GPU["GTX 1050 (GP107)<br/>FECS · GPCCS · SEC2 · GR"]
   IGPU["Intel UHD 630<br/>（負責顯示）"]
@@ -101,8 +101,8 @@ flowchart TD
 
 ### 1. 開機與韌體鏈
 
-1. OpenCore 注入 `PascalPost.kext`（需要 boot-arg `-ppost`）。kext 匹配到 GTX 1050 之後，自己執行 VBIOS devinit，把 GPU 從冷開機狀態帶起來（POST）。
-2. LaunchDaemon `gpu-autoinit` 等 kext 出現後，執行 `kextdev ready`，由 `pascalpostctl` 依序完成：
+1. OpenCore 注入 `PascalGPU.kext`（需要 boot-arg `-ppost`）。kext 匹配到 GTX 1050 之後，自己執行 VBIOS devinit，把 GPU 從冷開機狀態帶起來（POST）。
+2. LaunchDaemon `gpu-autoinit` 等 kext 出現後，執行 `kextdev ready`，由 `pascalgpuctl` 依序完成：
    - **reset** GPU；
    - 上傳 linux-firmware 的 GP10x 韌體，kext 會逐一核對 SHA-256 白名單；
    - 執行 **VPR scrubber**（NVDEC）；
@@ -140,9 +140,9 @@ GTX 1050 在這台機器上沒有接任何顯示輸出。Vulkan swapchain 的影
 
 **1. 編譯 kext**
 ```bash
-kext/PascalPost/build.sh ~/src/linux-firmware
+kext/PascalGPU/build.sh ~/src/linux-firmware
 ```
-輸出的 sha256 應該是 `9340203ff1ca96574b0f5b2ebbc0c9af945364100a63ff429f33b17815ec94c1`。這是可重現建置，與作者實際部署的 0.42 位元組完全相同。
+輸出的 sha256 應該是 `74aae9682e7bca0a3d681f02446085e92cf2aba93cb53126fb660147d98aa92d`。這是可重現建置，與作者實際部署的 0.43 位元組完全相同。
 
 **2. 安裝韌體**（逐一驗證 SHA-256，並產生 WPR）
 ```bash
@@ -173,7 +173,7 @@ Vulkan-Loader 請另外從 KhronosGroup 建置。
 ```bash
 vulkaninfo --summary
 ```
-應該看到 `NVIDIA GeForce GTX 1050 (PascalPost)`。也可以跑測試：
+應該看到 `NVIDIA GeForce GTX 1050 (PascalGPU)`。也可以跑測試：
 ```bash
 tests/build.sh && tests/nvpush_test && tests/nvmulti_test
 ```
@@ -202,16 +202,16 @@ llama-completion -m model.gguf -ngl 99 -c 2048 -p "Hello"
 ## 儲存庫結構
 
 ```
-kext/PascalPost/     kernel 驅動原始碼、建置腳本、Nouveau/NAK 產生的表格（gen/）
+kext/PascalGPU/      kernel 驅動原始碼、建置腳本、Nouveau/NAK 產生的表格（gen/）
 firmware/            韌體 SHA-256 清單、WPR 產生器、安裝腳本（不含任何韌體）
 mesa/patches/        Mesa 25.2.8 的 25 個補丁（nvkmd/xnu 後端、macOS 建置、Metal WSI）
 mesa/build-mesa.sh   套用補丁並建置 NVK
 tools/               kextdev、EFI 部署、開機初始化、Vulkan 安裝、glslc 包裝器
-userspace/           pascalpostctl（初始化控制）、vkprobe / vkcube-host（測試程式）
+userspace/           pascalgpuctl（初始化控制）、vkprobe / vkcube-host（測試程式）
 tests/               nvpush_test、nvmulti_test
 ```
 
-> 名稱說明：專案名稱是 **PascalGPU**。kernel 端的 IOKit class、bundle 與 kext 檔名目前仍是上游的 `PascalPost`，是為了與已部署的 0.42 保持二進位相容；預計在下一個 kext 版本改名。
+> 名稱說明：0.43 起 kernel 驅動也改名為 **PascalGPU**（`PascalGPU.kext`、bundle `org.pascalgpu.PascalGPU`、IOKit class `PascalGPU`），ABI 與 0.42（原名 PascalPost）相同。Mesa 與工具會先找 `PascalGPU`，找不到再找 `PascalPost`，所以舊 kext 仍可使用。boot-arg 仍是 `-ppost`。部署腳本會停用舊的 `PascalPost.kext` 條目，兩者不可同時啟用。
 
 ---
 
@@ -224,15 +224,14 @@ tests/               nvpush_test、nvmulti_test
    - BO 放到 VRAM，需要 BAR1 對應與 copy engine 上傳；
    - 降低 state restore 與提交的成本。
 3. **隔離**：把 fence 移到每個 client 自己的位址空間。
-4. **kext 改名為 PascalGPU**：同步修改 IOKit class、bundle ID，以及 Mesa 與工具的 service matching。
-5. **Metal（研究階段）**：M0 可行性研究的結論是，要讓 GPU 出現在 Metal 裝置列表，需要：
+4. **Metal（研究階段）**：M0 可行性研究的結論是，要讓 GPU 出現在 Metal 裝置列表，需要：
    - 一個 `IOAccelerator` 子類 kext；
    - 一個 `/Library/GPUBundles` 下的 plugin。
 
    第一道關卡是：從 OpenCore 注入的 kext 不能 link SystemKC。compute、graphics、桌面整合各要數個月以上，而且有 library validation、跨 GPU 合成等結構性障礙。
 
    參考：[nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver) 為 Turing 以後的 GPU 實作了 Metal plugin（建在 NVK 之上），kext 經由 AuxKC 載入而非 OpenCore 注入，證明這條路可行。該專案採 PolyForm Noncommercial 授權，本專案只參考其公開文件中的做法，不引用其程式碼。
-6. **調頻**：在沒有 NVIDIA 簽章的 PMU 韌體之前做不到。
+5. **調頻**：在沒有 NVIDIA 簽章的 PMU 韌體之前做不到。
 
 ---
 

@@ -1,0 +1,69 @@
+From ec0a45d81d58a54b90e8f4f14ed436ee1920eca1 Mon Sep 17 00:00:00 2001
+From: Project HybridGPU <hybridgpu@localhost>
+Date: Mon, 7 Dec 2026 17:47:51 +0800
+Subject: [PATCH] nvk/xnu: find the PascalGPU service (PascalPost before 0.43)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c | 24 +++++++++++++++----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+index 1ac73c4..3aa5bfa 100644
+--- a/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/xnu/nvkmd_xnu_pdev.c
+@@ -45,6 +45,22 @@ static const struct nv_device_info gp107m_mock_info = {
+    .bar_size_B = 256ull << 20,
+ };
+ 
++/* The kernel driver is PascalGPU since 0.43.0 (it was PascalPost before;
++ * same ABI).  Look for the new class first and fall back to the old one so a
++ * rolled-back kext keeps working. */
++static io_service_t
++find_pascal_service(void)
++{
++   static const char *const classes[] = { "PascalGPU", "PascalPost" };
++   for (unsigned i = 0; i < 2; i++) {
++      io_service_t svc = IOServiceGetMatchingService(
++         kIOMainPortDefault, IOServiceMatching(classes[i]));
++      if (svc != IO_OBJECT_NULL)
++         return svc;
++   }
++   return IO_OBJECT_NULL;
++}
++
+ /* PascalPost intentionally restricts its UserClient to the root helper.  NVK
+  * discovery therefore reads only the published IORegistry identity; it does
+  * not open a privileged connection or infer a GPU from the SMBIOS. */
+@@ -52,8 +68,7 @@ static VkResult
+ query_registry_device(struct nv_device_info *info, bool *qmd_ext, bool *native,
+                       bool *ctx_restore)
+ {
+-   io_service_t svc = IOServiceGetMatchingService(
+-      kIOMainPortDefault, IOServiceMatching("PascalPost"));
++   io_service_t svc = find_pascal_service();
+    if (svc == IO_OBJECT_NULL)
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+ 
+@@ -100,7 +115,7 @@ query_registry_device(struct nv_device_info *info, bool *qmd_ext, bool *native,
+     * GP107M device, not a Dell/SMBIOS fallback. */
+    *info = gp107m_mock_info;
+    snprintf(info->device_name, sizeof(info->device_name),
+-            "NVIDIA GeForce GTX 1050 (PascalPost)");
++            "NVIDIA GeForce GTX 1050 (PascalGPU)");
+    CFRelease(props);
+    return VK_SUCCESS;
+ }
+@@ -108,8 +123,7 @@ query_registry_device(struct nv_device_info *info, bool *qmd_ext, bool *native,
+ static uint32_t
+ open_pascalpost_userclient(void)
+ {
+-   io_service_t svc = IOServiceGetMatchingService(
+-      kIOMainPortDefault, IOServiceMatching("PascalPost"));
++   io_service_t svc = find_pascal_service();
+    if (svc == IO_OBJECT_NULL)
+       return IO_OBJECT_NULL;
+    io_connect_t conn = IO_OBJECT_NULL;
+-- 
+2.39.5 (Apple Git-154)
+

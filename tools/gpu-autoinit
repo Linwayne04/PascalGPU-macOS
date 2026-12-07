@@ -6,8 +6,8 @@ MARK=/var/db/pascalgpu-autoinit.inprogress
 echo "$(date '+%F %T') start"
 if [ -e "$MARK" ]; then echo "previous init did not finish ($(cat "$MARK")): skipped"; exit 0; fi
 i=0
-while ! /usr/sbin/ioreg -r -c PascalPost -d 1 | /usr/bin/grep -q PascalPost && [ $i -lt 120 ]; do sleep 1; i=$((i+1)); done
-/usr/sbin/ioreg -r -c PascalPost -d 1 | /usr/bin/grep -q PascalPost || { echo "PascalPost not attached (boot-arg -ppost?): skipped"; exit 0; }
+while ! /usr/sbin/ioreg -r -c PascalGPU -d 1 | /usr/bin/grep -q PascalGPU && [ $i -lt 120 ]; do sleep 1; i=$((i+1)); done
+/usr/sbin/ioreg -r -c PascalGPU -d 1 | /usr/bin/grep -q PascalGPU || { echo "PascalGPU not attached (boot-arg -ppost?): skipped"; exit 0; }
 date '+%F %T' > "$MARK"; /bin/sync
 /usr/local/sbin/kextdev ready; rc=$?
 /bin/rm -f "$MARK"

@@ -23,6 +23,12 @@
 #include <time.h>
 #include <unistd.h>
 
+/* PascalGPU >= 0.43.0 (same ABI as PascalPost 0.42); fall back to the old class name. */
+static io_service_t pascal_service(void) {
+  io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalGPU"));
+  return s ? s : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalPost"));
+}
+
 static int fails;
 static const char *who = "parent";
 #define CHECK(c, ...) do { if (c) printf("  ok   [%s] ", who); else { printf("  FAIL [%s] ", who); fails++; } \
@@ -51,7 +57,7 @@ static uint64_t wait_seq(io_connect_t c, uint64_t seq, uint64_t ms) {
 }
 static io_connect_t open_conn(void) {
     io_connect_t c = 0;
-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalPost"));
+    io_service_t s = pascal_service();
     if (!s) return 0;
     if (IOServiceOpen(s, mach_task_self(), 0, &c)) c = 0;
     IOObjectRelease(s);
@@ -59,7 +65,7 @@ static io_connect_t open_conn(void) {
 }
 // BO of SZ bytes, CPU-mapped, bound at VA
 static int setup(struct cl *x) {
-    if (!(x->c = open_conn())) { CHECK(0, "open PascalPost"); return 0; }
+    if (!(x->c = open_conn())) { CHECK(0, "open PascalGPU"); return 0; }
     uint64_t in[4] = { SZ, 0 }, out[2];
     kern_return_t k = call(x->c, 11, in, 2, out, 2);
     if (k) { CHECK(0, "bo-alloc -> 0x%x", k); return 0; }
@@ -125,7 +131,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct cl p = { 0 };
     {   io_connect_t c = open_conn();
-        if (!c) { fprintf(stderr, "cannot open PascalPost\n"); return 2; }
+        if (!c) { fprintf(stderr, "cannot open PascalGPU\n"); return 2; }
         uint64_t st[4] = { 0 };
         call(c, 9, NULL, 0, st, 4);
         if (st[0] != 1) { fprintf(stderr, "session not open (%llu): run kextdev ready\n", st[0]); return 2; }

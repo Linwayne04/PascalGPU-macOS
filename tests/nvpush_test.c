@@ -7,6 +7,12 @@
 #include <string.h>
 #include <time.h>
 
+/* PascalGPU >= 0.43.0 (same ABI as PascalPost 0.42); fall back to the old class name. */
+static io_service_t pascal_service(void) {
+  io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalGPU"));
+  return s ? s : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalPost"));
+}
+
 static io_connect_t g;
 static int fails;
 #define CHECK(c, ...) do { if (c) printf("  ok   " __VA_ARGS__); else { printf("  FAIL " __VA_ARGS__); fails++; } printf("\n"); } while (0)
@@ -31,8 +37,8 @@ static uint64_t wait_seq(uint64_t seq, uint64_t ms) {
 
 int main(int argc, char **argv) {
     int fault = argc > 1 && !strcmp(argv[1], "--fault");
-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalPost"));
-    if (!s || IOServiceOpen(s, mach_task_self(), 0, &g)) { fprintf(stderr, "cannot open PascalPost\n"); return 2; }
+    io_service_t s = pascal_service();
+    if (!s || IOServiceOpen(s, mach_task_self(), 0, &g)) { fprintf(stderr, "cannot open PascalGPU\n"); return 2; }
     IOObjectRelease(s);
     uint64_t st[4] = { 0 };
     call(9, NULL, 0, st, 4);

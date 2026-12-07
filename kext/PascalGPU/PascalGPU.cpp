@@ -1,4 +1,4 @@
-// PascalPost 0.4.0: POST GP107, poi confronto BAR1 / finestra PRAMIN in sola lettura della VRAM.
+// PascalGPU 0.43.0 (was PascalPost 0.42.0; renamed, no functional change). Based on PascalPost by Stefano Mastrodonato.
 //
 // PRIMO KEXT CHE SCRIVE SULLA GPU. Si attiva solo con il boot-arg -ppost: senza, probe() rifiuta il
 // dispositivo e lo prende PascalProbe (punteggio più basso). Tutto quello che scrive è volatile
@@ -117,7 +117,7 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 
-#define PSLOG(fmt, ...) IOLog("PascalPost: " fmt "\n", ##__VA_ARGS__)
+#define PSLOG(fmt, ...) IOLog("PascalGPU: " fmt "\n", ##__VA_ARGS__)
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -131,7 +131,7 @@ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 // 0.30.0 (ANALISI_36 strada D, Test 51): comando reg-leggi (selettore 10) in SOLA LETTURA: legge fino a 1024 registri BAR0
 // consecutivi, solo dentro le zone di PMC, PTIMER, GPIO/PMGR, PTHERM, PMU (senza le porte IMEM/DMEM), anello PRIV e PTRIM
 // (PLL e contatori delle frequenze). Nessuna scrittura: serve solo a vedere se i registri delle frequenze sono leggibili.
-extern "C" { KMOD_EXPLICIT_DECL(it.xps9560.PascalPost, "0.30.0", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.pascalgpu.PascalGPU, "0.30.0", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -299,8 +299,8 @@ struct PmuApp {
     uint32_t data_addr, data_addr_pmu, data_size;
 };
 
-class PascalPost : public IOService {
-    OSDeclareDefaultStructors(PascalPost)
+class PascalGPU : public IOService {
+    OSDeclareDefaultStructors(PascalGPU)
 
     IOPCIDevice *fPci  = nullptr;
     IOMemoryMap *fBar0 = nullptr;
@@ -531,11 +531,11 @@ public:
     void stop(IOService *provider) override;
 };
 
-OSDefineMetaClassAndStructors(PascalPost, IOService)
+OSDefineMetaClassAndStructors(PascalGPU, IOService)
 
 static bool bootFlag(const char *name) { int dummy = 0; return PE_parse_boot_argn(name, &dummy, sizeof dummy); }
 
-bool PascalPost::readVbios() {
+bool PascalGPU::readVbios() {
     const char *source = nullptr;
     IOACPIPlatformDevice *acpi = acpiPowerDevice(&source);
     if (!acpi || acpi->validateObject("_ROM") != kIOReturnSuccess) {
@@ -567,7 +567,7 @@ bool PascalPost::readVbios() {
 // DGPU1000 service name.  The PCI device normally carries the companion as an
 // object property; on some IORegistry revisions only its exact ACPI path is
 // present, so resolve that path and finally walk the ACPI parent chain.
-IOACPIPlatformDevice *PascalPost::acpiPowerDevice(const char **source) {
+IOACPIPlatformDevice *PascalGPU::acpiPowerDevice(const char **source) {
     if (source) *source = nullptr;
     if (!fPci) return nullptr;
     IOACPIPlatformDevice *acpi = OSDynamicCast(IOACPIPlatformDevice, fPci->getProperty("acpi-device"));
@@ -598,7 +598,7 @@ IOACPIPlatformDevice *PascalPost::acpiPowerDevice(const char **source) {
     return nullptr;
 }
 
-bool PascalPost::findBitToken(char id, uint8_t *ver, uint16_t *size, uint16_t *ptr) const {
+bool PascalGPU::findBitToken(char id, uint8_t *ver, uint16_t *size, uint16_t *ptr) const {
     const uint8_t *p = (const uint8_t *)fRom->getBytesNoCopy();
     uint32_t len = romLen();
     for (uint32_t bit = 0; bit + 12 <= len; bit++) {
@@ -614,7 +614,7 @@ bool PascalPost::findBitToken(char id, uint8_t *ver, uint16_t *size, uint16_t *p
 }
 
 // nouveau nvbios_pmuTe / pmuEe / pmuEp / pmuRm
-bool PascalPost::findPmuApp(uint8_t type, PmuApp *a) const {
+bool PascalGPU::findPmuApp(uint8_t type, PmuApp *a) const {
     uint8_t ver; uint16_t size, ptr;
     if (!findBitToken('p', &ver, &size, &ptr) || ver != 2 || size < 4) return false;
     uint32_t tab = rom32(ptr);
@@ -648,7 +648,7 @@ bool PascalPost::findPmuApp(uint8_t type, PmuApp *a) const {
 }
 
 // nvkm_falcon_reset per gp102_pmu_flcn: gm200_flcn_disable, poi gm200_flcn_enable
-bool PascalPost::resetPmu() {
+bool PascalGPU::resetPmu() {
     auto resetEng = [this]() -> bool {          // gp102_flcn_reset_eng + gm200_flcn_reset_wait_mem_scrubbing
         mask32(FLCN_ENGCTL, 1, 1);
         IODelay(10);
@@ -670,7 +670,7 @@ bool PascalPost::resetPmu() {
     return true;
 }
 
-void PascalPost::pmuCode(uint32_t pmu, uint32_t img, uint32_t len, bool sec) {
+void PascalGPU::pmuCode(uint32_t pmu, uint32_t img, uint32_t len, bool sec) {
     wr32(FLCN_IMEMC, 0x01000000 | (sec ? 0x10000000 : 0) | pmu);
     uint32_t i;
     for (i = 0; i < len; i += 4) {
@@ -680,24 +680,24 @@ void PascalPost::pmuCode(uint32_t pmu, uint32_t img, uint32_t len, bool sec) {
     while (i & 0xff) { wr32(FLCN_IMEMD, 0); i += 4; }
 }
 
-void PascalPost::pmuData(uint32_t pmu, uint32_t img, uint32_t len) {
+void PascalGPU::pmuData(uint32_t pmu, uint32_t img, uint32_t len) {
     wr32(FLCN_DMEMC, 0x01000000 | pmu);
     for (uint32_t i = 0; i < len; i += 4) wr32(FLCN_DMEMD, rom32(img + i));
 }
 
-uint32_t PascalPost::pmuArgs(uint32_t argp, uint32_t argi) {
+uint32_t PascalGPU::pmuArgs(uint32_t argp, uint32_t argi) {
     wr32(FLCN_DMEMC, argp);
     wr32(FLCN_DMEMC, rd32(FLCN_DMEMD) + argi);
     return rd32(FLCN_DMEMD);
 }
 
-void PascalPost::pmuExec(uint32_t init_addr) {
+void PascalGPU::pmuExec(uint32_t init_addr) {
     wr32(FLCN_BOOTVEC, init_addr);
     wr32(FLCN_DMACTL, 0);
     wr32(FLCN_CPUCTL, 0x2);
 }
 
-bool PascalPost::loadApp(const PmuApp &a) {
+bool PascalGPU::loadApp(const PmuApp &a) {
     if (!resetPmu()) return false;
     pmuCode(a.boot_addr_pmu, a.boot_addr, a.boot_size, false);
     pmuCode(a.code_addr_pmu, a.code_addr, a.code_size, true);
@@ -706,7 +706,7 @@ bool PascalPost::loadApp(const PmuApp &a) {
 }
 
 // gm200_devinit_post
-bool PascalPost::runDevinit() {
+bool PascalGPU::runDevinit() {
     uint8_t ver; uint16_t size, I;
     if (!findBitToken('I', &ver, &size, &I) || ver != 1 || size < 0x1c) {
         PSLOG("token BIT 'I' assente o non valido"); setProperty("PS-result", "BIT I non valido"); return false;
@@ -745,7 +745,7 @@ bool PascalPost::runDevinit() {
 }
 
 // gm200_devinit_preos: esegue PRE_OS senza aspettare il risultato
-void PascalPost::runPreOs() {
+void PascalGPU::runPreOs() {
     PmuApp app;
     if (!findPmuApp(kAppPreOs, &app)) { setProperty("PS-preos", "non trovata"); return; }
     if (!loadApp(app)) { setProperty("PS-preos", "reset PMU fallito"); return; }
@@ -754,7 +754,7 @@ void PascalPost::runPreOs() {
     PSLOG("PRE_OS avviata");
 }
 
-void PascalPost::report(const char *prefix) {
+void PascalGPU::report(const char *prefix) {
     char key[40];
     uint32_t devinit = rd32(NV_DEVINIT_STATUS), memrng = rd32(NV_PFB_MMU_LOCAL_MEMORY_RANGE);
     uint32_t enable = rd32(NV_PMC_ENABLE), fbpa = rd32(NV_TOP_FBPA_COUNT), totalMB = 0;
@@ -783,7 +783,7 @@ static uint32_t fnv1a(const uint32_t *w, uint32_t n) {
 }
 
 // solo letture: come sono legate le BAR e se c'è una regione VPR bloccata
-void PascalPost::reportBarBinds() {
+void PascalGPU::reportBarBinds() {
     uint32_t win = rd32(NV_PBUS_BAR0_WINDOW), bar1 = rd32(NV_PBUS_BAR1_BLOCK);
     uint32_t bind = rd32(NV_PBUS_BIND_STATUS), bar2 = rd32(NV_PBUS_BAR2_BLOCK), vpr = rd32(NV_PFB_VPR_STATUS);
     put32("PS-bar0-window", win); put32("PS-bar1-block", bar1); put32("PS-bind-status", bind);
@@ -794,7 +794,7 @@ void PascalPost::reportBarBinds() {
 }
 
 // 64 byte da BAR1[offset] e dallo stesso indirizzo fisico via PRAMIN; il chiamante gestisce 0x1700
-void PascalPost::compareSample(uint32_t index, uint32_t offset, volatile const uint8_t *bar1) {
+void PascalGPU::compareSample(uint32_t index, uint32_t offset, volatile const uint8_t *bar1) {
     uint32_t a[kSampleWords], b[kSampleWords];
     volatile const uint32_t *p = (volatile const uint32_t *)(bar1 + offset);
     for (uint32_t i = 0; i < kSampleWords; i++) a[i] = p[i];
@@ -832,7 +832,7 @@ static uint32_t pageHash(volatile const uint32_t *p) {
 static uint32_t patternA(uint32_t i) { return 0xA5000000u | (i * 4); }   // dipende dall'indirizzo
 
 // ANALISI_06 §4-§6. Il chiamante rimette a posto la finestra 0x1700 dopo.
-void PascalPost::writeTest(volatile uint8_t *bar1, bool cmpOk) {
+void PascalGPU::writeTest(volatile uint8_t *bar1, bool cmpOk) {
     if (!testEnabled("-ppostwr")) { if (!fCmdFlag) setProperty("PS-wr-enabled", "No"); return; }
     setProperty("PS-wr-enabled", "Yes");
     put32("PS-wr-target", kWrTarget);
@@ -933,7 +933,7 @@ static const uint32_t kFifoRegs[] = {
     0x800020, 0x800024, 0x800028, 0x80002c, 0x800030, 0x800034, 0x800038, 0x80003c,  // PCCSR canali 4-7
 };
 
-void PascalPost::reportFifo() {
+void PascalGPU::reportFifo() {
     static constexpr uint32_t kPtop = 0x022700, kPtopWords = 64;
     uint32_t ptop[kPtopWords];
     uint32_t used = 0;
@@ -953,7 +953,7 @@ void PascalPost::reportFifo() {
 }
 
 // attende che (reg & mask) sia diverso da zero (wantSet) o zero (!wantSet), con passo di 10 us
-bool PascalPost::waitReg(uint32_t reg, uint32_t mask, bool wantSet, uint32_t timeoutUs) {
+bool PascalGPU::waitReg(uint32_t reg, uint32_t mask, bool wantSet, uint32_t timeoutUs) {
     for (uint32_t t = 0; t <= timeoutUs; t += 10) {
         bool set = (rd32(reg) & mask) != 0;
         if (set == wantSet) return true;
@@ -963,7 +963,7 @@ bool PascalPost::waitReg(uint32_t reg, uint32_t mask, bool wantSet, uint32_t tim
 }
 
 // ANALISI_08 §3-§5. Il chiamante rimette a posto la finestra 0x1700 dopo.
-void PascalPost::cmdTest(volatile uint8_t *bar1, bool cmpOk) {
+void PascalGPU::cmdTest(volatile uint8_t *bar1, bool cmpOk) {
     if (!testEnabled("-ppostcmd")) { if (!fCmdFlag) setProperty("PS-cmd-enabled", "No"); return; }
     setProperty("PS-cmd-enabled", "Yes");
     volatile uint32_t *m = (volatile uint32_t *)bar1;      // BAR1 in modo fisico: offset = indirizzo VRAM
@@ -1123,7 +1123,7 @@ void PascalPost::cmdTest(volatile uint8_t *bar1, bool cmpOk) {
           result, gpGet, sem, waitedUs, teardownOk ? "ok" : "NO", restoreOk ? "ok" : "NO");
 }
 
-void PascalPost::engnStatus(const char *key) {
+void PascalGPU::engnStatus(const char *key) {
     char buf[kEngnCount * 11 + 1];
     uint32_t pos = 0;
     for (uint32_t n = 0; n < kEngnCount && pos < sizeof buf; n++)
@@ -1133,7 +1133,7 @@ void PascalPost::engnStatus(const char *key) {
 
 // ANALISI_09 §2-§5: copia di una pagina di VRAM con il copy engine LCE2. Il canale è quello del Test 13
 // (cmdTest), qui ricostruito per intero: cmdTest resta invariato. Il chiamante rimette a posto 0x1700.
-void PascalPost::ceTest(volatile uint8_t *bar1, bool cmpOk) {
+void PascalGPU::ceTest(volatile uint8_t *bar1, bool cmpOk) {
     if (!testEnabled("-ppostce")) { if (!fCmdFlag) setProperty("PS-ce-enabled", "No"); return; }
     setProperty("PS-ce-enabled", "Yes");
     volatile uint32_t *m = (volatile uint32_t *)bar1;      // BAR1 in modo fisico: offset = indirizzo VRAM
@@ -1351,20 +1351,20 @@ void PascalPost::ceTest(volatile uint8_t *bar1, bool cmpOk) {
 
 static uint64_t nowNs() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns; }
 
-void PascalPost::putK(const char *p, const char *n, uint32_t v) {
+void PascalGPU::putK(const char *p, const char *n, uint32_t v) {
     char k[64]; snprintf(k, sizeof k, "PS-%s-%s", p, n); setProperty(k, v, 32);
 }
-void PascalPost::strK(const char *p, const char *n, const char *s) {
+void PascalGPU::strK(const char *p, const char *n, const char *s) {
     char k[64]; snprintf(k, sizeof k, "PS-%s-%s", p, n); setProperty(k, s);
 }
 
-bool PascalPost::vSave(VSave &s) {
+bool PascalGPU::vSave(VSave &s) {
     s.buf = (uint32_t *)IOMalloc(s.size);
     if (!s.buf) return false;
     for (uint32_t i = 0; i < s.size / 4; i++) s.buf[i] = vR(s.base + i * 4);
     return true;
 }
-bool PascalPost::vRestore(VSave &s) {
+bool PascalGPU::vRestore(VSave &s) {
     if (!s.buf) return true;
     for (uint32_t i = 0; i < s.size / 4; i++) vW(s.base + i * 4, s.buf[i]);
     OSSynchronizeIO();
@@ -1376,7 +1376,7 @@ bool PascalPost::vRestore(VSave &s) {
 }
 
 // stessi controlli di ceTest: se uno fallisce non si scrive niente
-const char *PascalPost::chPrecheck(bool cmpOk) {
+const char *PascalGPU::chPrecheck(bool cmpOk) {
     uint32_t memrng = rd32(NV_PFB_MMU_LOCAL_MEMORY_RANGE);
     uint64_t vram = (uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20);
     if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) return "POST non fatto";
@@ -1397,7 +1397,7 @@ const char *PascalPost::chPrecheck(bool cmpOk) {
 }
 
 // una voce da 8 byte di una tabella delle pagine da 4 KiB
-void PascalPost::ptSet(uint32_t pt, uint32_t idx, uint64_t addr, uint64_t flags) {
+void PascalGPU::ptSet(uint32_t pt, uint32_t idx, uint64_t addr, uint64_t flags) {
     uint64_t pte = (addr >> 4) | flags;
     vW(pt + idx * 8, (uint32_t)pte);
     vW(pt + idx * 8 + 4, (uint32_t)(pte >> 32));
@@ -1405,7 +1405,7 @@ void PascalPost::ptSet(uint32_t pt, uint32_t idx, uint64_t addr, uint64_t flags)
 
 // §2: azzera le 15 pagine, tabelle (PD0[8..10] -> PT, PT2, PT3), mappa identica delle strutture,
 // blocco istanza/RAMFC e runlist come cmdTest. Le aree dati le mappa il chiamante.
-void PascalPost::chBuild() {
+void PascalGPU::chBuild() {
     for (uint32_t a = kCmdBase; a < kCmdBase + kChSize; a += 4) vW(a, 0);
     vW(kCmdPd3, gp100Pde(kCmdPd2));
     vW(kCmdPd2, gp100Pde(kCmdPd1));
@@ -1431,34 +1431,34 @@ void PascalPost::chBuild() {
 }
 
 // segmento 0: semaphore dell'host da 16 byte (slot 0, con timestamp) e SET_OBJECT sul sottocanale 4
-uint32_t PascalPost::pbSeg0(uint32_t at) {
+uint32_t PascalGPU::pbSeg0(uint32_t at) {
     const uint32_t w[] = { pbHdr(0, 0x010, 4), 0, semSlot(0), kHostPayload, 0x2u /* RELEASE, 16 byte */,
                            pbHdr(kCeSubc, 0x000, 1), kCeClass };
     for (uint32_t i = 0; i < 7; i++) vW(at + i * 4, w[i]);
     return 7;
 }
 // una copia del copy engine, a righe da 4 KiB, con semaphore a quattro parole sullo slot indicato
-uint32_t PascalPost::pbCopy(uint32_t at, uint32_t slot, uint32_t src, uint32_t dst, uint32_t lines) {
+uint32_t PascalGPU::pbCopy(uint32_t at, uint32_t slot, uint32_t src, uint32_t dst, uint32_t lines) {
     const uint32_t w[] = { pbHdr(kCeSubc, 0x240, 3), 0, semSlot(slot), slotPayload(slot),
                            pbHdr(kCeSubc, 0x400, 8), 0, src, 0, dst, 0x1000, 0x1000, 0x1000, lines,
                            pbHdr(kCeSubc, 0x300, 1), kChLaunch4 };
     for (uint32_t i = 0; i < 15; i++) vW(at + i * 4, w[i]);
     return 15;
 }
-void PascalPost::gpEntry(uint32_t i, uint32_t seg, uint32_t words) {
+void PascalGPU::gpEntry(uint32_t i, uint32_t seg, uint32_t words) {
     vW(kCmdGpfifo + i * 8, seg);
     vW(kCmdGpfifo + i * 8 + 4, words << 10);
 }
 
 // le 15 pagine di strutture identiche viste da PRAMIN
-bool PascalPost::chTablesOk() {
+bool PascalGPU::chTablesOk() {
     praminWindow(kCmdBase);
     for (uint32_t a = kCmdBase; a < kCmdBase + kChSize; a += 4) if (praminRd(a) != vR(a)) return false;
     return true;
 }
 
 // §4.3 di ANALISI_09: LCE2 acceso, TLB, USERD, PBDMA 2, bind e start del canale, runlist 5
-bool PascalPost::chStart(const char *p, bool *tlbOk) {
+bool PascalGPU::chStart(const char *p, bool *tlbOk) {
     mask32(NV_PMC_ENABLE, kCmdEngnPmc, kCmdEngnPmc);
     putK(p, "pmc-after", rd32(NV_PMC_ENABLE));
     IODelay(20);
@@ -1478,7 +1478,7 @@ bool PascalPost::chStart(const char *p, bool *tlbOk) {
 }
 
 // kick: GP_PUT = put via BAR1, poi attesa (max 100 ms) di GP_GET = put e degli slot [first, last]
-bool PascalPost::chKick(uint32_t put, uint32_t first, uint32_t last, uint32_t *waitedUs) {
+bool PascalGPU::chKick(uint32_t put, uint32_t first, uint32_t last, uint32_t *waitedUs) {
     vW(kCmdUserd + 0x8c, put);
     OSSynchronizeIO();
     (void)vR(kCmdUserd + 0x8c);
@@ -1492,10 +1492,10 @@ bool PascalPost::chKick(uint32_t put, uint32_t first, uint32_t last, uint32_t *w
     return false;
 }
 
-uint64_t PascalPost::semTs(uint32_t k) { return (uint64_t)vR(semSlot(k) + 8) | ((uint64_t)vR(semSlot(k) + 12) << 32); }
+uint64_t PascalGPU::semTs(uint32_t k) { return (uint64_t)vR(semSlot(k) + 8) | ((uint64_t)vR(semSlot(k) + 12) << 32); }
 
 // tempo tra due slot in ns (0 se mancano) e velocità corrispondente in MB/s (10^6 byte/s)
-void PascalPost::putSpan(const char *p, const char *name, uint32_t a, uint32_t b, uint32_t bytes) {
+void PascalGPU::putSpan(const char *p, const char *name, uint32_t a, uint32_t b, uint32_t bytes) {
     uint64_t ta = semTs(a), tb = semTs(b);
     uint32_t ns = (vR(semSlot(a)) == slotPayload(a) && vR(semSlot(b)) == slotPayload(b) && tb > ta)
                   ? (uint32_t)((tb - ta) > 0xffffffffull ? 0xffffffffu : (tb - ta)) : 0;
@@ -1505,7 +1505,7 @@ void PascalPost::putSpan(const char *p, const char *name, uint32_t a, uint32_t b
 }
 
 // diagnosi letta prima dello smontaggio (LCE2 ancora acceso). Restituisce i bit utili per l'esito.
-void PascalPost::chDiag(const char *p, bool started, ChDiag *d) {
+void PascalGPU::chDiag(const char *p, bool started, ChDiag *d) {
     d->pfifo = rd32(NV_PFIFO_INTR);
     d->fault = rd32(NV_PFIFO_MMU_FAULT_ID);
     putK(p, "pfifo-intr", d->pfifo);
@@ -1537,7 +1537,7 @@ void PascalPost::chDiag(const char *p, bool started, ChDiag *d) {
 }
 
 // smontaggio come ceTest, comunque sia andata; pulisce solo i bit che il test può aver acceso
-bool PascalPost::chStop(const char *p, uint32_t savedPmc, uint32_t savedUserd) {
+bool PascalGPU::chStop(const char *p, uint32_t savedPmc, uint32_t savedUserd) {
     bool ok = true;
     mask32(NV_PCCSR_CTRL + kCmdChid * 8, 0x800, 0x800);
     wr32(NV_PFIFO_PREEMPT, 0x01000000u | kCmdTsg);
@@ -1572,7 +1572,7 @@ static const char *chResult(bool tablesOk, bool runlistOk, bool hostOk, const Ch
 }
 
 // ===== Test 15 (ANALISI_10 §3): coda di 5 voci GPFIFO, kick in due tempi, 4 copie da 512 KiB =====
-void PascalPost::qTest(volatile uint8_t *bar1, bool cmpOk) {
+void PascalGPU::qTest(volatile uint8_t *bar1, bool cmpOk) {
     const char *P = "q";
     if (!testEnabled("-ppostq")) { if (!fCmdFlag) setProperty("PS-q-enabled", "No"); return; }
     setProperty("PS-q-enabled", "Yes");
@@ -1649,7 +1649,7 @@ void PascalPost::qTest(volatile uint8_t *bar1, bool cmpOk) {
 }
 
 // ===== Test 16 (ANALISI_10 §4): RAM del Mac -> VRAM -> RAM del Mac, 512 KiB per verso =====
-void PascalPost::sysTest(volatile uint8_t *bar1, bool cmpOk) {
+void PascalGPU::sysTest(volatile uint8_t *bar1, bool cmpOk) {
     const char *P = "sys";
     if (!testEnabled("-ppostsys")) { if (!fCmdFlag) setProperty("PS-sys-enabled", "No"); return; }
     setProperty("PS-sys-enabled", "Yes");
@@ -1757,7 +1757,7 @@ static constexpr uint32_t kSec2Pmc = 1u << 14;     // PTOP (Test 11): SEC2 reset
 static constexpr uint32_t NV_SEC2  = 0x087000, NV_FECS = 0x409000, NV_GPCCS = 0x41a000;
 static constexpr uint32_t NV_PFB_VPR_INFO = 0x100cd0, NV_PFB_WPR_INFO = 0x100cd4;
 
-void PascalPost::grRecon() {
+void PascalGPU::grRecon() {
     const char *P = "gr";
     if (!testEnabled("-ppostgr")) { if (!fCmdFlag) setProperty("PS-gr-enabled", "No"); return; }
     setProperty("PS-gr-enabled", "Yes");
@@ -1852,7 +1852,7 @@ static uint32_t le32(const uint8_t *b, uint32_t off) {
     return (uint32_t)b[off] | ((uint32_t)b[off + 1] << 8) | ((uint32_t)b[off + 2] << 16) | ((uint32_t)b[off + 3] << 24);
 }
 
-void PascalPost::vprInfo(const char *key) {
+void PascalGPU::vprInfo(const char *key) {
     char v[64]; uint32_t pv = 0;
     for (uint32_t i = 0; i < 4; i++) {
         wr32(NV_PFB_VPR_INFO, i);
@@ -1861,12 +1861,12 @@ void PascalPost::vprInfo(const char *key) {
     setProperty(key, v);
 }
 
-bool PascalPost::vprScrubRequired() {     // gp102_fb_vpr_scrub_required
+bool PascalGPU::vprScrubRequired() {     // gp102_fb_vpr_scrub_required
     wr32(NV_PFB_VPR_INFO, 0x2);
     return (rd32(NV_PFB_VPR_INFO) & 0x10) != 0;
 }
 
-void PascalPost::scrubTest() {
+void PascalGPU::scrubTest() {
     const char *P = "scrub";
     if (!testEnabled("-ppostscrub")) { if (!fCmdFlag) setProperty("PS-scrub-enabled", "No"); return; }
     setProperty("PS-scrub-enabled", "Yes");
@@ -1995,7 +1995,7 @@ void PascalPost::scrubTest() {
           still ? "bloccata" : "libera", after);
 }
 
-void PascalPost::probeBar1() {
+void PascalGPU::probeBar1() {
     static constexpr uint32_t kSampleBytes = kSampleWords * 4;
     reportBarBinds();
 
@@ -2062,7 +2062,7 @@ void PascalPost::probeBar1() {
 static constexpr uint32_t kFwMaxSize = 256 * 1024;
 
 // il file viene accettato solo se dimensione e SHA-256 coincidono con una voce della tabella
-IOReturn PascalPost::fwLoad(const uint8_t *data, uint32_t len, uint64_t *slotOut) {
+IOReturn PascalGPU::fwLoad(const uint8_t *data, uint32_t len, uint64_t *slotOut) {
     if (!data || !len || len > kFwMaxSize) return kIOReturnBadArgument;
     Sha256 s; uint8_t h[32];
     sha256Init(&s); sha256Update(&s, data, len); sha256Final(&s, h);
@@ -2085,14 +2085,14 @@ IOReturn PascalPost::fwLoad(const uint8_t *data, uint32_t len, uint64_t *slotOut
     return kIOReturnNotPermitted;
 }
 
-uint64_t PascalPost::fwMask() const {
+uint64_t PascalGPU::fwMask() const {
     uint64_t m = 0;
     for (uint32_t i = 0; i < kFwCount; i++) if (fFw[i]) m |= 1ull << i;
     return m;
 }
 
 // ANALISI_15 §2: DGPU._OFF / _ON (SSDT di test, _HID DGPU1000), stato PCI salvato e ripristinato, nuovo POST
-IOReturn PascalPost::resetGpu() {
+IOReturn PascalGPU::resetGpu() {
     const char *P = "reset";
     if (fSession == 1) return kIOReturnBusy;                // 0.24.0: prima cp-chiudi
     if (!fCmdLock || !IOLockTryLock(fCmdLock)) return kIOReturnBusy;
@@ -2206,14 +2206,14 @@ static void wrLe32(uint8_t *b, uint32_t off, uint32_t v) {
     b[off] = (uint8_t)v; b[off + 1] = (uint8_t)(v >> 8); b[off + 2] = (uint8_t)(v >> 16); b[off + 3] = (uint8_t)(v >> 24);
 }
 
-int PascalPost::fwSlot(const char *name) const {
+int PascalGPU::fwSlot(const char *name) const {
     for (uint32_t i = 0; i < kFwCount; i++) if (!strcmp(kFwTable[i].name, name)) return (int)i;
     return -1;
 }
 
 // selettore 4: pacchetto WPR costruito da costruisci_wpr_01.py; accettato solo se le firme sono quelle dei
 // file *_sig caricati con fw (verificati con SHA-256) e la struttura è coerente
-IOReturn PascalPost::wprLoad(const uint8_t *d, uint32_t len) {
+IOReturn PascalGPU::wprLoad(const uint8_t *d, uint32_t len) {
     if (!d || len < 0x300 || len > kAcrHalf || (len & 3)) return kIOReturnBadArgument;
     uint32_t seen = 0, n = 0;
     for (uint32_t o = 0;; o += 24) {
@@ -2254,7 +2254,7 @@ IOReturn PascalPost::wprLoad(const uint8_t *d, uint32_t len) {
     return kIOReturnSuccess;
 }
 
-void PascalPost::wprRange(uint32_t *start, uint32_t *limit) {   // gm200_acr_wpr_check (32 bit: VRAM < 4 GiB)
+void PascalGPU::wprRange(uint32_t *start, uint32_t *limit) {   // gm200_acr_wpr_check (32 bit: VRAM < 4 GiB)
     uint32_t saved = rd32(NV_PFB_WPR_INFO);
     wr32(NV_PFB_WPR_INFO, 2); uint64_t s = (uint64_t)(rd32(NV_PFB_WPR_INFO) & 0xffffff00) << 8;
     wr32(NV_PFB_WPR_INFO, 3); uint64_t l = ((uint64_t)(rd32(NV_PFB_WPR_INFO) & 0xffffff00) << 8) + 0x20000;
@@ -2275,7 +2275,7 @@ static constexpr uint32_t kBlCodeSize = 0x200, kBlTag = 0xfd; // acr/bl.bin: sta
 static constexpr uint32_t kSec2ImemLimit = 0x10000;          // HWCFG di SEC2 (Test 17): IMEM 64 KiB
 
 // prepara blocco istanza e tabelle (gp100_vmm_join: VER2 | 64 KiB) e scrive l'immagine dell'ACR
-bool PascalPost::acrVmmBuild(const uint8_t *img) {
+bool PascalGPU::acrVmmBuild(const uint8_t *img) {
     for (uint32_t a = kAvBase; a < kAvBase + kAvSize; a += 4) vW(a, 0);
     vW(kAvPd3, gp100Pde(kAvPd2));
     vW(kAvPd2, gp100Pde(kAvPd1));
@@ -2307,7 +2307,7 @@ bool PascalPost::acrVmmBuild(const uint8_t *img) {
 }
 
 // gm200_flcn_fw_load con blocco istanza + bootloader + descrittore flcn_bl_dmem_desc_v1 in DMEM
-const char *PascalPost::acrLoadB(const uint8_t *bl, uint32_t *bindStat) {
+const char *PascalGPU::acrLoadB(const uint8_t *bl, uint32_t *bindStat) {
     // invalidazione TLB per il nuovo PDB (come chStart)
     waitReg(NV_MMU_CTRL, 0x00ff0000, true, 2000);
     wr32(NV_MMU_INV_PDB, (kAvPd3 >> 12) << 4);
@@ -2362,7 +2362,7 @@ const char *PascalPost::acrLoadB(const uint8_t *bl, uint32_t *bindStat) {
 // in VRAM come gf100_fb_oneinit: 4 KiB ciascuna, azzerate), 0x100cc4 bit 18:17 = min(0x1000 >> 16, 2) = 0
 static constexpr uint32_t kFbMmuWr = 0x02120000, kFbMmuRd = 0x02121000;
 static constexpr uint32_t kFbMmuWrF = 0x02140000, kFbMmuRdF = 0x02160000;   // 0.18.0: 128 KiB ciascuna
-void PascalPost::acrFbInit(bool full) {
+void PascalGPU::acrFbInit(bool full) {
     if (!fFlushPage) {
         fFlushPage = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
                          kIODirectionInOut | kIOMemoryPhysicallyContiguous, 0x1000, 0x000000FFFFFFF000ULL);
@@ -2392,7 +2392,7 @@ void PascalPost::acrFbInit(bool full) {
 }
 
 // 0.18.0: azzera le voci ZBC 1-15 come la traccia di nouveau (TEST_25)
-void PascalPost::acrLtcInit() {
+void PascalGPU::acrLtcInit() {
     for (uint32_t i = 1; i < 16; i++) {
         mask32(0x17e338, 0xf, i);
         for (uint32_t r = 0x17e33c; r <= 0x17e348; r += 4) wr32(r, 0);
@@ -2404,7 +2404,7 @@ void PascalPost::acrLtcInit() {
 }
 
 // 0.17.0: TRACEPC del falcon SEC2 (gm200_flcn_tracepc) e registri di stato, letti dopo che l'ACR si è fermato
-void PascalPost::acrDiag(const char *p) {
+void PascalGPU::acrDiag(const char *p) {
     uint32_t tidx = rd32(NV_SEC2 + 0x148);
     uint32_t nr = (tidx & 0xff0000) >> 16;
     if (nr > 16) nr = 16;
@@ -2421,7 +2421,7 @@ void PascalPost::acrDiag(const char *p) {
     strK(p, "falcon-state", st);
 }
 
-void PascalPost::acrTest(volatile uint8_t *bar1, bool cmpOk) {
+void PascalGPU::acrTest(volatile uint8_t *bar1, bool cmpOk) {
     const char *P = "acr";
     bool pio = testEnabled("-ppostacrpio");                 // variante A (0.15.0); altrimenti variante B
     fMt = testEnabled("-ppostmt") || testEnabled("-ppostmt1") || testEnabled("-ppostmt32") ||
@@ -2707,7 +2707,7 @@ void PascalPost::acrTest(volatile uint8_t *bar1, bool cmpOk) {
 #include "gr_sw_01.h"        // Nouveau v6.6 sw_ctx/sw_bundle_init/sw_method_init
 #include "gr_mmio_01.h"      // Nouveau gp107 runtime MMIO list
 
-const char *PascalPost::grInitTrace() {
+const char *PascalGPU::grInitTrace() {
     // Nouveau gp107_gr_load() applies the verified sw_nonctx stream and then
     // runs gf100_gr_init()'s generation-specific callbacks.  The callbacks
     // are part of the real runtime chain; applying sw_nonctx alone is not
@@ -2788,7 +2788,7 @@ const char *PascalPost::grInitTrace() {
 }
 
 // gp102_sec2_acr_bootstrap_falcon sulla coda 0 (0x01000000, 128 byte); risposta sulla coda messaggi (0x01000080, 128 byte)
-const char *PascalPost::sec2Bootstrap(uint32_t id, const char *name, const char *domain) {
+const char *PascalGPU::sec2Bootstrap(uint32_t id, const char *name, const char *domain) {
     const char *P = domain;
     char key[48];
     uint32_t head = rd32(NV_SEC2 + 0xa00), tail = rd32(NV_SEC2 + 0xa04);
@@ -2822,7 +2822,7 @@ const char *PascalPost::sec2Bootstrap(uint32_t id, const char *name, const char 
     return nullptr;
 }
 
-uint32_t PascalPost::fecsAsk(uint32_t data, uint32_t mthd, uint32_t timeoutUs) {
+uint32_t PascalGPU::fecsAsk(uint32_t data, uint32_t mthd, uint32_t timeoutUs) {
     wr32(0x409800, 0); wr32(0x409500, data); wr32(0x409504, mthd);
     if (!timeoutUs) return 0;
     for (uint32_t t = 0; t < timeoutUs; t += 10) {
@@ -2833,7 +2833,7 @@ uint32_t PascalPost::fecsAsk(uint32_t data, uint32_t mthd, uint32_t timeoutUs) {
     return 0;
 }
 
-bool PascalPost::fecsTest(bool acrOk) {
+bool PascalGPU::fecsTest(bool acrOk) {
     const char *P = "fecs", *fail = nullptr, *stage = "ACR";
     uint32_t sCtx = 0, sZcull = 0, sPm = 0;
     if (!acrOk) fail = "ACR non riuscito";
@@ -2901,20 +2901,20 @@ static const struct { uint32_t va, pa, size, flags; } kGdMap[] = {   // VA e dim
     { 0x250000, kGdAttrib, 0x127000, 0x21 }, { kGdCtxVa, kGdCtx, 0xe3000, 0x01 },
 };
 
-void PascalPost::gdPtSet(uint32_t va, uint64_t pa, uint32_t flags) {
+void PascalGPU::gdPtSet(uint32_t va, uint64_t pa, uint32_t flags) {
     const uint32_t chunk = (va >> 21) & 3u;
     const uint32_t idx = (va >> 12) & 0x1ffu;
     ptSet(kGdPt + chunk * 0x1000, idx, pa, flags);
 }
 
-uint64_t PascalPost::gdPtGet(uint32_t va) const {
+uint64_t PascalGPU::gdPtGet(uint32_t va) const {
     const uint32_t chunk = (va >> 21) & 3u;
     const uint32_t idx = (va >> 12) & 0x1ffu;
     const uint32_t pt = kGdPt + chunk * 0x1000 + idx * 8;
     return (uint64_t)vR(pt) | ((uint64_t)vR(pt + 4) << 32);
 }
 
-bool PascalPost::grWaitIdle() {
+bool PascalGPU::grWaitIdle() {
     for (uint32_t t = 0; t < 20000; t++) {
         (void)rd32(0x400700);
         (void)rd32(0x002640);
@@ -2924,7 +2924,7 @@ bool PascalPost::grWaitIdle() {
     return false;
 }
 
-bool PascalPost::goldenMem() {
+bool PascalGPU::goldenMem() {
     if (!fBar1 || fBar1->getLength() < kGdEnd) return false;
     for (uint32_t a = kGdBase; a < kGdEnd; a += 4) vW(a, 0);
     vW(kGdPd3, gp100Pde(kGdPd2));
@@ -2950,7 +2950,7 @@ bool PascalPost::goldenMem() {
     return waitReg(NV_MMU_CTRL, 0x00008000, true, 2000);
 }
 
-bool PascalPost::fecsWait(uint32_t okBit, uint32_t errBit, const char *name) {
+bool PascalGPU::fecsWait(uint32_t okBit, uint32_t errBit, const char *name) {
     uint32_t v = 0; bool ok = false;
     for (uint32_t t = 0; t < 200000; t++) {
         v = rd32(0x409800);
@@ -2962,7 +2962,7 @@ bool PascalPost::fecsWait(uint32_t okBit, uint32_t errBit, const char *name) {
     return ok;
 }
 
-bool PascalPost::goldenTest() {
+bool PascalGPU::goldenTest() {
     const char *P = "golden", *fail = nullptr, *stage = "memoria";
     uint32_t diff = 0, nonZero = 0, done = 0;
     bool head = false, bound = false;
@@ -3213,23 +3213,23 @@ static uint32_t floatBits(uint32_t v) {
 }
 static uint32_t mtB(uint32_t i) { return i % 7 + 1; }
 
-uint32_t PascalPost::mtInputA(uint32_t i) const {
+uint32_t PascalGPU::mtInputA(uint32_t i) const {
     if (fMtDiag == 1) return i == 0 ? floatBits(41) : floatBits(i);
     return floatBits(i);
 }
-uint32_t PascalPost::mtInputB(uint32_t i) const {
+uint32_t PascalGPU::mtInputB(uint32_t i) const {
     if (fMtDiag == 1) return floatBits(1);
     if (fMtDiag == 2) return floatBits(1);
     if (fMtDiag == 3) return floatBits(2);
     return floatBits(mtB(i));
 }
-uint32_t PascalPost::mtExpected(uint32_t i) const {
+uint32_t PascalGPU::mtExpected(uint32_t i) const {
     if (fMtDiag == 1) return floatBits(42);
     if (fMtDiag == 2) return floatBits(i + 1);
     if (fMtDiag == 3) return floatBits(i * 2 + 1);
     return floatBits(i * mtB(i) + 1);
 }
-const char *PascalPost::mtDiagName() const {
+const char *PascalGPU::mtDiagName() const {
     switch (fMtDiag) {
     case 1: return "minimal-writeback";
     case 2: return "thread-index";
@@ -3246,7 +3246,7 @@ static constexpr uint32_t kJbCodeVa = 0x800000, kJbParVa = 0x810000, kJbQmdVa = 
 static_assert((kJbDataVa2 >> 21) == 8, "tabelle della versione 2");
 static constexpr uint32_t kJbCodeMax = 0x10000, kJbDataMax = 0x4000000, kJbDataMax1 = 0x400000, kJbHdr = 128, kJbParMax = 0x1000;
 
-void PascalPost::jobMem() {
+void PascalGPU::jobMem() {
     for (uint32_t o = 0; o < 0x3000; o += 4) vW(kJbPt + o, 0);                     // tre tabelle: VA 8-10, 10-12 e 12-14 MiB
     for (uint32_t o = 0; o < 0x1000; o += 4) vW(kJbQmd + o, 0);
     for (uint32_t i = 0; i < 3; i++) vW(kGdPd0 + (4 + i) * 16 + 8, gp100Pde(kJbPt + i * 0x1000));
@@ -3266,7 +3266,7 @@ void PascalPost::jobMem() {
     OSSynchronizeIO();
 }
 
-void PascalPost::cpMem() {
+void PascalGPU::cpMem() {
     for (uint32_t o = 0; o < 0x1000; o += 4) vW(kCpRes + o, kCpFill);
     for (uint32_t o = 0; o < 0x2000; o += 4) vW(kCpCode + o, 0);
     const uint64_t *prog = fMt ? kMtProg : kCpProg;
@@ -3322,7 +3322,7 @@ void PascalPost::cpMem() {
     for (uint32_t o = 0; o < kCpSlmSize; o += 0x1000) gdPtSet(kCpSlmVa + o, kCpSlm + o, 1);
     OSSynchronizeIO();
 }
-bool PascalPost::cpMemOk() {
+bool PascalGPU::cpMemOk() {
     const uint64_t *prog = fMt ? kMtProg : kCpProg;
     const uint32_t progWords = fMt ? kMtWords : kCpProgWords;
     for (uint32_t i = 0; i < progWords; i++)
@@ -3352,7 +3352,7 @@ bool PascalPost::cpMemOk() {
            gdPtGet(kCpSlmVa) == ((kCpSlm >> 4) | 1);
 }
 // errori di GPC, TPC e SM (2 GPC: 2 e 3 TPC), risultato del programma
-void PascalPost::cpReport(const char *fail, const char *stage, bool launched) {
+void PascalGPU::cpReport(const char *fail, const char *stage, bool launched) {
     const char *P = fMt ? "mt" : "cp";
     char t[220]; uint32_t p = 0;
     static const uint32_t tpcs[2] = { 2, 3 };
@@ -3389,7 +3389,7 @@ void PascalPost::cpReport(const char *fail, const char *stage, bool launched) {
     PSLOG("cp: valore 0x%08x, vicini cambiati %u, pattern errati %u, guardia %u, %s", v, neighbours, patternBad, guardChanged, stage);
 }
 
-void PascalPost::mtReport(const char *fail, bool launched) {
+void PascalGPU::mtReport(const char *fail, bool launched) {
     const char *P = "mt";
     uint32_t good = 0, bad = 0, unwritten = 0, guard = 0, inBad = 0, pos = 0;
     char l[200]; l[0] = 0;
@@ -3426,7 +3426,7 @@ static constexpr uint32_t kCxPt = kCxBase + 0x10000;        // 35 tabelle: 1 di 
 static constexpr uint32_t kCxCtlVa = 0x106000, kCxRamVa = 0x400000, kCxBytes = 0x400000, kCxChid = 1, kCxTsg = 1;
 static constexpr uint32_t kCxUserd = kGcUserd + 0x200;      // passo 0x200 tra i canali (traccia: chid 0, 1, 2)
 
-const char *PascalPost::cxOpen() {
+const char *PascalGPU::cxOpen() {
     fCxOn = false;
     if (!(fPci->configRead16(kIOPCIConfigCommand) & 0x4)) return "bus master spento";
     if (!(rd32(NV_PMC_ENABLE) & kCmdEngnPmc)) return "LCE2 spento";
@@ -3500,7 +3500,7 @@ const char *PascalPost::cxOpen() {
 }
 
 // una copia a righe da 4 KiB (bytes multiplo di 4096) con semaforo a quattro parole; max 5 s
-bool PascalPost::cxCopy(uint32_t src, uint32_t dst, uint32_t bytes) {
+bool PascalGPU::cxCopy(uint32_t src, uint32_t dst, uint32_t bytes) {
     if (!fCxOn || !bytes || (bytes & 0xfff)) return false;
     uint32_t seq = ++fCxSeq, pay = 0x43500000u | (seq & 0xfffff), pbo = (seq & 15) * 0x100;
     const uint32_t semVa = kCxCtlVa + 0x2000;
@@ -3527,7 +3527,7 @@ bool PascalPost::cxCopy(uint32_t src, uint32_t dst, uint32_t bytes) {
     return true;
 }
 
-bool PascalPost::cxStop() {
+bool PascalGPU::cxStop() {
     if (!fCxOn) return true;
     mask32(NV_PCCSR_CTRL + kCxChid * 8, 0x800, 0x800);
     wr32(NV_PFIFO_PREEMPT, 0x01000000u | kCxTsg);
@@ -3539,7 +3539,7 @@ bool PascalPost::cxStop() {
     return ok && rd32(NV_PCCSR_INST + kCxChid * 8) == 0;
 }
 
-bool PascalPost::chanStop() {
+bool PascalGPU::chanStop() {
     bool cxOk = cxStop();                                   // 0.26.0: prima il canale di copia
     mask32(NV_PCCSR_CTRL + kGcChid * 8, 0x800, 0x800);
     wr32(NV_PFIFO_PREEMPT, 0x01000000u | kGcTsg);
@@ -3555,7 +3555,7 @@ bool PascalPost::chanStop() {
 }
 
 // true se GPC/TPC/SM, GR, PFIFO o MMU segnalano un errore; il dettaglio va in t
-bool PascalPost::jobErrors(char *t, uint32_t n) {
+bool PascalGPU::jobErrors(char *t, uint32_t n) {
     uint32_t e108 = rd32(0x400108), e100 = rd32(0x400100), f = rd32(NV_PFIFO_MMU_FAULT_ID), c18 = rd32(0x409c18);
     uint32_t pf = rd32(NV_PFIFO_INTR), p = 0, any = e108 | e100 | f | c18 | pf;
     static const uint32_t tpcs[2] = { 2, 3 };
@@ -3592,13 +3592,13 @@ bool PascalPost::jobErrors(char *t, uint32_t n) {
 }
 
 // gp100_temp_get: bit 29 = valido, gradi = (valore & 0x1fff8) >> 8. Sola lettura
-int PascalPost::gpuTemp() {
+int PascalGPU::gpuTemp() {
     if (fGone || !fMmio) return -1;
     uint32_t v = rd32(0x020460);
     return (v & 0x20000000) && v != 0xffffffffu ? (int)((v & 0x1fff8) >> 8) : -1;
 }
 
-IOReturn PascalPost::cpOpen(uint64_t out[2]) {
+IOReturn PascalGPU::cpOpen(uint64_t out[2]) {
     if (!fCmdLock) return kIOReturnNotReady;
     uint64_t seq = 0;
     // 0.41.0: bump the generation under the lock and before the session can turn live, so no bind can
@@ -3617,7 +3617,7 @@ IOReturn PascalPost::cpOpen(uint64_t out[2]) {
     return r != kIOReturnSuccess ? r : fSession == 1 ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
-void PascalPost::cpStatus(uint64_t out[4]) {
+void PascalGPU::cpStatus(uint64_t out[4]) {
     out[0] = fSession; out[1] = fJobDone; out[2] = fJobSeq; out[3] = fResetCount;
     if (fCmdLock && IOLockTryLock(fCmdLock)) {              // non durante un reset o un lavoro
         int t = gpuTemp();
@@ -3627,7 +3627,7 @@ void PascalPost::cpStatus(uint64_t out[4]) {
     }
 }
 
-IOReturn PascalPost::cpClose(uint64_t out[1], bool admin, uint32_t self) {
+IOReturn PascalGPU::cpClose(uint64_t out[1], bool admin, uint32_t self) {
     if (!fCmdLock || !IOLockTryLock(fCmdLock)) return kIOReturnBusy;
     IOReturn r = kIOReturnSuccess;
     bool nat = false;                                       // 0.42.0 review: native contexts still open
@@ -3663,7 +3663,7 @@ enum { JH_MAGIC = 0, JH_VER = 4, JH_TOTAL = 8, JH_SIZE = 12, JH_SHA = 16, JH_GX 
 static constexpr uint32_t kJbSmemMax = 0xC000, kJbBarMax = 16, kJbSlmMax = 64, kJbCrsMax = 0x800;
 
 // out: 0 ns della GPU, 1 esito (0 ok, 1 tempo scaduto, 2 errore GPU, 3 semaforo incoerente, 4 copia fallita), 2 sequenza, 3 ms
-IOReturn PascalPost::cpRun(const uint8_t *inl, IOMemoryDescriptor *imd, uint64_t len, uint8_t *outInl, IOMemoryDescriptor *omd, uint64_t resLen, uint64_t out[4]) {
+IOReturn PascalGPU::cpRun(const uint8_t *inl, IOMemoryDescriptor *imd, uint64_t len, uint8_t *outInl, IOMemoryDescriptor *omd, uint64_t resLen, uint64_t out[4]) {
     const char *P = "job";
     const uint64_t t0 = nowNs();
     // 0.33.0: IORegistry updates cost ~10-20 us each; detailed keys are written for the
@@ -3942,7 +3942,7 @@ IOReturn PascalPost::cpRun(const uint8_t *inl, IOMemoryDescriptor *imd, uint64_t
     return ret;
 }
 
-void PascalPost::grchTest(bool cp) {
+void PascalGPU::grchTest(bool cp) {
     const char *P = "grch", *fail = nullptr, *stage = "precheck";
     const uint32_t nMmio = (uint32_t)(sizeof kGrMmio / sizeof kGrMmio[0]);
     bool started = false, host = false, gr = false, rlOk = false;
@@ -4197,11 +4197,11 @@ static const struct { uint32_t id; const char *flag; bool bar1; } kCmds[] = {
     { 26, "-ppostmt-read", true },
 };
 
-bool PascalPost::testEnabled(const char *flag) const {
+bool PascalGPU::testEnabled(const char *flag) const {
     return bootFlag(flag) || (fCmdFlag && strcmp(fCmdFlag, flag) == 0);
 }
 
-IOReturn PascalPost::runCommand(uint32_t id, uint64_t *seqOut) {
+IOReturn PascalGPU::runCommand(uint32_t id, uint64_t *seqOut) {
     const char *flag = nullptr; bool bar1 = false;
     for (const auto &c : kCmds) if (c.id == id) { flag = c.flag; bar1 = c.bar1; }
     if (!flag) return kIOReturnBadArgument;
@@ -4229,7 +4229,7 @@ IOReturn PascalPost::runCommand(uint32_t id, uint64_t *seqOut) {
     return ret;
 }
 
-void PascalPost::status(uint64_t out[5]) {
+void PascalGPU::status(uint64_t out[5]) {
     out[0] = 0x001d00;                                       // versione 0.29.0
     out[1] = fMmio ? ((rd32(NV_DEVINIT_STATUS) >> 1) & 1) : 0;
     out[2] = fMmio ? rd32(NV_PMC_ENABLE) : 0xFFFFFFFFu;
@@ -4237,21 +4237,21 @@ void PascalPost::status(uint64_t out[5]) {
     out[4] = fCmdFlag ? 1 : 0;
 }
 
-void PascalPost::status7(uint64_t out[7]) {
+void PascalGPU::status7(uint64_t out[7]) {
     status(out);
     out[5] = fwMask();
     out[6] = fResetCount | (fGone ? 0x80000000ull : 0);
 }
 
 // 0.42.0: up to kNvMaxUserClients at once (was one); native state is per client (nvOpenCtx)
-bool PascalPost::claimClient() {
+bool PascalGPU::claimClient() {
     for (;;) {
         SInt32 n = fClientOpen;
         if (n >= (SInt32)kNvMaxUserClients) return false;
         if (OSCompareAndSwap((UInt32)n, (UInt32)(n + 1), (volatile UInt32 *)&fClientOpen)) return true;
     }
 }
-void PascalPost::releaseClient() { OSDecrementAtomic(&fClientOpen); }
+void PascalGPU::releaseClient() { OSDecrementAtomic(&fClientOpen); }
 
 // 0.30.0 (ANALISI_36 D): sola lettura dei registri, solo in queste zone [lo, hi). Le porte IMEM/DMEM del PMU (0x10a180-0x10a1ff)
 // sono escluse perché la lettura sposta il loro puntatore interno.
@@ -4267,7 +4267,7 @@ static const RegZone kRegZones[] = {
     { 0x132000, 0x138000 },     // PTRIM: PLL, divisori, contatori delle frequenze
 };
 
-IOReturn PascalPost::regRead(uint32_t off, uint32_t n, uint32_t *out) {
+IOReturn PascalGPU::regRead(uint32_t off, uint32_t n, uint32_t *out) {
     if (!out || (off & 3) || n == 0 || n > 1024) return kIOReturnBadArgument;
     uint64_t end = (uint64_t)off + 4ull * n;
     bool ok = false;
@@ -4290,7 +4290,7 @@ static_assert(sizeof(NvSeg) == 16, "push-submit ABI");
 
 static uint32_t pdeTable(uint32_t lo) { return (lo & 2) ? (lo & ~0xfu) << 4 : 0; }
 
-bool PascalPost::nvTables() {
+bool PascalGPU::nvTables() {
     if (fNvBo && fNvMap) return true;
     NvBo *b = (NvBo *)IOMalloc(kNvBoSlots * sizeof(NvBo));
     NvMap *m = (NvMap *)IOMalloc(kNvMapSlots * sizeof(NvMap));
@@ -4308,7 +4308,7 @@ bool PascalPost::nvTables() {
 // channel was stopped (VRAM may have been power-cycled), so every client's tables and mappings are
 // forgotten (call with fV valid). The fence sequence continues from the value in memory, so a stale
 // fence can never look newer than the next submit.
-void PascalPost::nvSync() {
+void PascalGPU::nvSync() {
     if (fNvGen == fOpenGen) return;
     // 0.42.0 review: a client can outlive a session change now; with no channel that may still run old
     // PTEs (fNvMayUse clear) its BOs are no longer GPU-reachable, so freeing them must not quarantine them
@@ -4322,13 +4322,13 @@ void PascalPost::nvSync() {
     fNvGen = fOpenGen;
 }
 
-bool PascalPost::nvVram() {
+bool PascalGPU::nvVram() {
     if (fSession != 1 || fGone || !fMmio || !fJobMap || fJobMap->getLength() < kNvPoolEnd) return false;
     fV = (volatile uint32_t *)fJobMap->getVirtualAddress();
     return true;
 }
 
-void PascalPost::nvFail(const char *why) {
+void PascalGPU::nvFail(const char *why) {
     char t[400]; t[0] = 0;
     jobErrors(t, sizeof t);
     strK("nv", "errors", t); strK("nv", "result", why);
@@ -4341,7 +4341,7 @@ void PascalPost::nvFail(const char *why) {
 
 // all submitted work retired: kernel fence reached, GPFIFO drained, GR engine not busy (twice, 20 us apart).
 // The fence alone could be forged by a user push; GP_GET (USERD, not in any VMM) and the engine status cannot.
-bool PascalPost::nvIdle(uint32_t tmoMs) {
+bool PascalGPU::nvIdle(uint32_t tmoMs) {
     const uint64_t t0 = nowNs();
     uint32_t stable = 0;
     for (uint32_t i = 0;; i++) {
@@ -4354,7 +4354,7 @@ bool PascalPost::nvIdle(uint32_t tmoMs) {
     }
 }
 
-bool PascalPost::nvTlb() {
+bool PascalGPU::nvTlb() {
     OSSynchronizeIO();
     (void)vR(kGdPd3);
     waitReg(NV_MMU_CTRL, 0x00ff0000, true, 2000);
@@ -4364,7 +4364,7 @@ bool PascalPost::nvTlb() {
     return waitReg(NV_MMU_CTRL, 0x00008000, true, 2000);
 }
 
-int PascalPost::nvSlot(uint32_t cid, uint64_t handle) const {
+int PascalGPU::nvSlot(uint32_t cid, uint64_t handle) const {
     uint32_t s = (uint32_t)(handle & 0xfff);
     if (!cid || handle >> 32 || !s || s > kNvBoSlots) return -1;
     const NvBo &b = fNvBo[s - 1];
@@ -4372,7 +4372,7 @@ int PascalPost::nvSlot(uint32_t cid, uint64_t handle) const {
 }
 
 // 0.42.0: page-table pages come from a bitmap over the VRAM pool and go back to it when a client closes
-uint32_t PascalPost::nvTable() {
+uint32_t PascalGPU::nvTable() {
     for (uint32_t w = 0; w < kNvPoolTables / 32; w++) {
         if (fNvPoolUsed[w] == 0xffffffffu) continue;
         uint32_t bit = (uint32_t)__builtin_ctz(~fNvPoolUsed[w]);
@@ -4385,14 +4385,14 @@ uint32_t PascalPost::nvTable() {
     return 0;
 }
 
-void PascalPost::nvTableFree(uint32_t t) {
+void PascalGPU::nvTableFree(uint32_t t) {
     if (t < kNvPool || t >= kNvPoolEnd || (t & 0xfff)) return;
     const uint32_t i = (t - kNvPool) >> 12;
     fNvPoolUsed[i / 32] &= ~(1u << (i % 32));
 }
 
 // return every table of an address space that the GPU can no longer walk (not current, or idle + TLB)
-void PascalPost::nvCtxFree(uint32_t cid) {
+void PascalGPU::nvCtxFree(uint32_t cid) {
     NvCtx &c = fNvCtx[cid];
     for (uint32_t e = 0; e < kNvPd1Hi - kNvPd1Lo; e++) {
         const uint32_t pd0 = c.pd0[e];
@@ -4407,7 +4407,7 @@ void PascalPost::nvCtxFree(uint32_t cid) {
 }
 
 // write a context's PD1 entries (cid 0: none) into the live kGdPd1
-void PascalPost::nvLivePd1(uint32_t cid) {
+void PascalGPU::nvLivePd1(uint32_t cid) {
     for (uint32_t e = 0; e < kNvPd1Hi - kNvPd1Lo; e++) {
         const uint32_t pd0 = cid ? fNvCtx[cid].pd0[e] : 0;
         const uint32_t at = kGdPd1 + (kNvPd1Lo + e) * 8;
@@ -4422,7 +4422,7 @@ void PascalPost::nvLivePd1(uint32_t cid) {
 // considered hung and the session is failed closed (reset needed) instead of livelocking everyone.
 // Residual risk (documented): the fence is in the shared channel VM, so a deliberately malicious GPU
 // program can forge it; isolation between clients is against accidents, not a hostile GPU program.
-bool PascalPost::nvSwitch(uint32_t cid) {
+bool PascalGPU::nvSwitch(uint32_t cid) {
     if (fNvCur == cid) return true;
     if (!nvIdle(kNvSwitchMs)) {
         // one continuous wait only: a gap of more than 1 s between failed attempts starts over
@@ -4440,7 +4440,7 @@ bool PascalPost::nvSwitch(uint32_t cid) {
 }
 
 // PT covering va in cid's address space (PD0 from cid's shadow PD1 -> PT); 0 if absent/exhausted
-uint32_t PascalPost::nvPt(uint32_t cid, uint64_t va, bool alloc) {
+uint32_t PascalGPU::nvPt(uint32_t cid, uint64_t va, bool alloc) {
     const uint32_t e = (uint32_t)((va >> 29) & 0x1ff);
     if (!cid || cid > kNvClients || e < kNvPd1Lo || e >= kNvPd1Hi) return 0;
     uint32_t &pd0 = fNvCtx[cid].pd0[e - kNvPd1Lo];
@@ -4458,7 +4458,7 @@ uint32_t PascalPost::nvPt(uint32_t cid, uint64_t va, bool alloc) {
     return pt >= kNvPool && pt < kNvPoolEnd ? pt : 0;
 }
 
-void PascalPost::nvClear(uint32_t cid, uint64_t va, uint64_t size) {
+void PascalGPU::nvClear(uint32_t cid, uint64_t va, uint64_t size) {
     for (uint64_t o = 0; o < size; o += 0x1000) {
         uint32_t pt = nvPt(cid, va + o, false);
         if (pt) ptSet(pt, (uint32_t)(((va + o) >> 12) & 0x1ff), 0, 0);
@@ -4466,11 +4466,11 @@ void PascalPost::nvClear(uint32_t cid, uint64_t va, uint64_t size) {
 }
 
 // teardown/stop only: the GPU cannot reach any BO any more
-void PascalPost::nvFreeBo(uint32_t i) { nvRelease(i, true); }
+void PascalGPU::nvFreeBo(uint32_t i) { nvRelease(i, true); }
 
 // Release a BO slot. Unless `safe`, pages the GPU may still translate (fNvMayUse) are parked, still wired,
 // until a verified power-off; with the quarantine full they are leaked rather than released.
-void PascalPost::nvRelease(uint32_t i, bool safe) {
+void PascalGPU::nvRelease(uint32_t i, bool safe) {
     NvBo &b = fNvBo[i];
     if (!b.md) return;
     bool parked = false;
@@ -4489,7 +4489,7 @@ void PascalPost::nvRelease(uint32_t i, bool safe) {
     b.size = 0; b.maps = 0; b.bound = false; b.cid = 0;
 }
 
-void PascalPost::nvDrainQuar() {
+void PascalGPU::nvDrainQuar() {
     for (uint32_t q = 0; q < 64; q++) {
         NvQuar &x = fNvQuar[q];
         if (!x.md) continue;
@@ -4499,7 +4499,7 @@ void PascalPost::nvDrainQuar() {
     }
 }
 
-uint32_t PascalPost::nvOpenCtx() {
+uint32_t PascalGPU::nvOpenCtx() {
     if (!fCmdLock) return 0;
     IOLockLock(fCmdLock);
     uint32_t cid = 0;
@@ -4509,7 +4509,7 @@ uint32_t PascalPost::nvOpenCtx() {
     return cid;
 }
 
-IOReturn PascalPost::nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint64_t out[2]) {
+IOReturn PascalGPU::nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint64_t out[2]) {
     if (!cid || cid > kNvClients || !size || (size & 0xfff) || size > kNvBoMax || flags) return kIOReturnBadArgument;
     if (!fCmdLock) return kIOReturnNotReady;
     IOLockLock(fCmdLock);
@@ -4550,7 +4550,7 @@ IOReturn PascalPost::nvBoAlloc(uint32_t cid, uint64_t size, uint64_t flags, uint
     return r;
 }
 
-IOMemoryDescriptor *PascalPost::nvBoMemory(uint32_t cid, uint32_t handle) {
+IOMemoryDescriptor *PascalGPU::nvBoMemory(uint32_t cid, uint32_t handle) {
     if (!fCmdLock) return nullptr;
     IOLockLock(fCmdLock);
     IOMemoryDescriptor *md = nullptr;
@@ -4566,7 +4566,7 @@ static bool nvKindOk(uint64_t k) {
     return k == 0x00 || k == 0x01 || k == 0x11 || k == 0x2a || k == 0x46 || k == 0x7b || k == 0xc3 || k == 0xfe;
 }
 
-IOReturn PascalPost::nvBind(uint32_t cid, uint64_t handle, uint64_t off, uint64_t va, uint64_t size, uint64_t kind) {
+IOReturn PascalGPU::nvBind(uint32_t cid, uint64_t handle, uint64_t off, uint64_t va, uint64_t size, uint64_t kind) {
     if (((off | va | size) & 0xfff) || !size || va < kNvVaLo || va >= kNvVaHi || size > kNvVaHi - va || !nvKindOk(kind)) return kIOReturnBadArgument;
     if (!fCmdLock) return kIOReturnNotReady;
     IOLockLock(fCmdLock);
@@ -4625,7 +4625,7 @@ IOReturn PascalPost::nvBind(uint32_t cid, uint64_t handle, uint64_t off, uint64_
     return r;
 }
 
-IOReturn PascalPost::nvUnbind(uint32_t cid, uint64_t va, uint64_t size) {
+IOReturn PascalGPU::nvUnbind(uint32_t cid, uint64_t va, uint64_t size) {
     if (!cid || cid > kNvClients || ((va | size) & 0xfff) || !size) return kIOReturnBadArgument;
     if (!fCmdLock) return kIOReturnNotReady;
     IOLockLock(fCmdLock);
@@ -4652,7 +4652,7 @@ IOReturn PascalPost::nvUnbind(uint32_t cid, uint64_t va, uint64_t size) {
     return r;
 }
 
-IOReturn PascalPost::nvBoFree(uint32_t cid, uint64_t handle) {
+IOReturn PascalGPU::nvBoFree(uint32_t cid, uint64_t handle) {
     if (!fCmdLock) return kIOReturnNotReady;
     IOLockLock(fCmdLock);
     IOReturn r = kIOReturnSuccess;
@@ -4684,7 +4684,7 @@ IOReturn PascalPost::nvBoFree(uint32_t cid, uint64_t handle) {
 // if another context's state may be loaded in GR (fNvStateCtx != cid), else skipped; bit 2 (segment 0
 // only) = more batches of the same command buffer follow (other contexts wait); bit 3 (segment 0 only) =
 // this is such a later batch: refused with Aborted if the hold lapsed meanwhile
-IOReturn PascalPost::nvSubmit(uint32_t cid, const void *segs, uint32_t bytes, uint64_t out[1]) {
+IOReturn PascalGPU::nvSubmit(uint32_t cid, const void *segs, uint32_t bytes, uint64_t out[1]) {
     if (!cid || cid > kNvClients || !segs || !bytes || bytes % sizeof(NvSeg) || bytes / sizeof(NvSeg) > kNvSegMax) return kIOReturnBadArgument;
     uint32_t n = bytes / sizeof(NvSeg);
     NvSeg sg[kNvSegMax];
@@ -4780,7 +4780,7 @@ IOReturn PascalPost::nvSubmit(uint32_t cid, const void *segs, uint32_t bytes, ui
 
 // out[0]: 0 done, 1 timeout (session stays open), 2 GPU fault (session blocked, reset needed).
 // 0.42.0: the lock is dropped between polls so other clients can submit/bind while one waits.
-IOReturn PascalPost::nvWait(uint32_t cid, uint64_t seq, uint64_t tmoMs, uint64_t out[1]) {
+IOReturn PascalGPU::nvWait(uint32_t cid, uint64_t seq, uint64_t tmoMs, uint64_t out[1]) {
     if (!cid || cid > kNvClients || !seq || seq > 0xffffffffull || tmoMs > 10000) return kIOReturnBadArgument;
     if (!fCmdLock) return kIOReturnNotReady;
     const uint64_t t0 = nowNs();
@@ -4809,7 +4809,7 @@ IOReturn PascalPost::nvWait(uint32_t cid, uint64_t seq, uint64_t tmoMs, uint64_t
 }
 
 // the client is gone: retire its work, remove its address space, release (or quarantine) its BOs
-void PascalPost::nvClientClosed(uint32_t cid) {
+void PascalGPU::nvClientClosed(uint32_t cid) {
     if (!cid || cid > kNvClients || !fCmdLock) return;
     IOLockLock(fCmdLock);
     if (fNvBo && fNvMap) {
@@ -4845,9 +4845,9 @@ void PascalPost::nvClientClosed(uint32_t cid) {
     IOLockUnlock(fCmdLock);
 }
 
-class PascalPostUserClient : public IOUserClient {
-    OSDeclareDefaultStructors(PascalPostUserClient)
-    PascalPost *fOwner = nullptr;
+class PascalGPUUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(PascalGPUUserClient)
+    PascalGPU *fOwner = nullptr;
     volatile UInt32 fClaimed = 0;                           // 0.42.0 review: CAS, so teardown runs once
     bool fAdmin = false;
     volatile UInt32 fCid = 0;                               // 0.42.0: native context, taken on first use
@@ -4872,9 +4872,9 @@ public:
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
 };
 
-OSDefineMetaClassAndStructors(PascalPostUserClient, IOUserClient)
+OSDefineMetaClassAndStructors(PascalGPUUserClient, IOUserClient)
 
-bool PascalPostUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) {
+bool PascalGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) {
     // The legacy firmware/reset selectors remain administrator-only.  A local
     // user may open the same service only for the bounded compute session
     // selectors (6..9); those selectors accept signed v4 jobs, enforce fixed
@@ -4885,21 +4885,21 @@ bool PascalPostUserClient::initWithTask(task_t owningTask, void *securityID, UIn
     return IOUserClient::initWithTask(owningTask, securityID, type, properties);
 }
 
-bool PascalPostUserClient::start(IOService *provider) {
-    fOwner = OSDynamicCast(PascalPost, provider);
+bool PascalGPUUserClient::start(IOService *provider) {
+    fOwner = OSDynamicCast(PascalGPU, provider);
     if (!fOwner || !fOwner->claimClient()) return false;   // 0.42.0: up to kNvMaxUserClients at once
     fClaimed = 1;
     if (!IOUserClient::start(provider)) { fOwner->releaseClient(); fClaimed = 0; return false; }
     return true;
 }
 
-bool PascalPostUserClient::enter() {
+bool PascalGPUUserClient::enter() {
     OSIncrementAtomic(&fBusy);                              // full barrier, then check: pairs with teardown
     if (fClosing || !fClaimed) { leave(); return false; }
     return true;
 }
 
-void PascalPostUserClient::teardown() {
+void PascalGPUUserClient::teardown() {
     OSCompareAndSwap(0, 1, &fClosing);
     OSSynchronizeIO();
     while (fBusy > 0) IOSleep(1);                           // a push-wait in flight returns within 10 s
@@ -4912,7 +4912,7 @@ void PascalPostUserClient::teardown() {
 
 // 0.42.0: a native context for this connection (allocated once, even with concurrent first calls)
 // (called only between enter() and leave(), so teardown cannot run concurrently)
-uint32_t PascalPostUserClient::cid() {
+uint32_t PascalGPUUserClient::cid() {
     const UInt32 cur = fCid;
     if (cur == 0xffffffffu) return 0;
     if (cur) return cur;
@@ -4922,18 +4922,18 @@ uint32_t PascalPostUserClient::cid() {
     return fCid == 0xffffffffu ? 0 : fCid;
 }
 
-IOReturn PascalPostUserClient::clientClose() {
+IOReturn PascalGPUUserClient::clientClose() {
     teardown();
     terminate();
     return kIOReturnSuccess;
 }
 
-void PascalPostUserClient::stop(IOService *provider) {
+void PascalGPUUserClient::stop(IOService *provider) {
     teardown();
     IOUserClient::stop(provider);
 }
 
-IOReturn PascalPostUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
+IOReturn PascalGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                               IOExternalMethodDispatch *, OSObject *, void *) {
     if (!fOwner || !a || !enter()) return kIOReturnNotAttached;   // 0.41.0: never after clientClose
     IOReturn r = call(selector, a);
@@ -4941,7 +4941,7 @@ IOReturn PascalPostUserClient::externalMethod(uint32_t selector, IOExternalMetho
     return r;
 }
 
-IOReturn PascalPostUserClient::call(uint32_t selector, IOExternalMethodArguments *a) {
+IOReturn PascalGPUUserClient::call(uint32_t selector, IOExternalMethodArguments *a) {
     // 0.40.0: local users also get the native VM/push selectors 11..16 (user VA range only, see nvBind)
     if (!fAdmin && (selector < 6 || selector > 16 || selector == 10)) return kIOReturnNotPermitted;
     uint32_t c = 0;
@@ -5093,14 +5093,14 @@ IOReturn PascalPostUserClient::call(uint32_t selector, IOExternalMethodArguments
 }
 
 // 0.40.0: CPU mapping of a BO, type = handle (IOConnectMapMemory64); the caller releases the descriptor
-IOReturn PascalPostUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
+IOReturn PascalGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
     if (!fOwner || !enter()) return kIOReturnNotAttached;
     IOReturn r = memFor(type, options, memory);
     leave();
     return r;
 }
 
-IOReturn PascalPostUserClient::memFor(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
+IOReturn PascalGPUUserClient::memFor(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
     if (!fOwner || !fClaimed || !options || !memory) return kIOReturnNotAttached;
     const uint32_t c = fCid;                                // only BOs this connection allocated
     IOMemoryDescriptor *md = c ? fOwner->nvBoMemory(c, type) : nullptr;
@@ -5110,18 +5110,18 @@ IOReturn PascalPostUserClient::memFor(UInt32 type, IOOptionBits *options, IOMemo
     return kIOReturnSuccess;
 }
 
-IOService *PascalPost::probe(IOService *provider, SInt32 *score) {
+IOService *PascalGPU::probe(IOService *provider, SInt32 *score) {
     if (!bootFlag("-ppost")) return nullptr;    // senza -ppost lascia il dispositivo a PascalProbe
     return IOService::probe(provider, score);
 }
 
-bool PascalPost::start(IOService *provider) {
+bool PascalGPU::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
     fPci->retain();
-    setProperty("PS-version", "0.42.0");
-    setProperty("IOUserClientClass", "PascalPostUserClient");   // 0.13.0: pascalctl
+    setProperty("PS-version", "0.43.0");
+    setProperty("IOUserClientClass", "PascalGPUUserClient");   // 0.13.0: pascalctl
     // Truthful PCI-backed registration; this does not claim IOAccelerator or Metal support.
     uint32_t pciId = fPci->configRead32(0x00);
     uint32_t pciRev = fPci->configRead32(0x08) & 0xffu;
@@ -5186,7 +5186,7 @@ bool PascalPost::start(IOService *provider) {
     return true;    // resta caricato, così le proprietà si leggono con ioreg
 }
 
-void PascalPost::stop(IOService *provider) {
+void PascalGPU::stop(IOService *provider) {
     fMmio = nullptr; fBar0Len = 0;
     OSSafeReleaseNULL(fJobMap);
     OSSafeReleaseNULL(fBar1);

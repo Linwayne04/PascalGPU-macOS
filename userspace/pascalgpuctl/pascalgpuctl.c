@@ -1,5 +1,4 @@
-/* Independent control path for the upstream PascalPost 0.18.0 kext.
- * It intentionally does not include PascalGPU's ABI or selectors. */
+/* pascalgpuctl: control path for PascalGPU.kext (firmware chain, reset, status). */
 #include <IOKit/IOKitLib.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdio.h>
@@ -15,10 +14,15 @@
 #define PP_FW_DIR "/usr/local/share/pascalgpu/firmware"
 #endif
 
+/* PascalGPU >= 0.43.0 (same ABI as PascalPost 0.42); fall back to the old class name. */
+static io_service_t pascal_service(void) {
+  io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalGPU"));
+  return s ? s : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalPost"));
+}
 static io_connect_t g_conn;
 static int open_post(void) {
-  io_service_t s=IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PascalPost"));
-  if (!s) { fprintf(stderr,"PascalPost service not found\n"); return 2; }
+  io_service_t s=pascal_service();
+  if (!s) { fprintf(stderr,"PascalGPU service not found\n"); return 2; }
   kern_return_t k=IOServiceOpen(s,mach_task_self(),0,&g_conn); IOObjectRelease(s);
   if(k!=KERN_SUCCESS){fprintf(stderr,"IOServiceOpen failed: 0x%x\n",k);return 1;} return 0;
 }
@@ -53,8 +57,7 @@ static int prepare(void) {
   return cfg("0x1f8");
 }
 static int property_yes(const char *key) {
-  io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
-                                                       IOServiceMatching("PascalPost"));
+  io_service_t service = pascal_service();
   if (!service) return 0;
   CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
   CFTypeRef value = name ? IORegistryEntryCreateCFProperty(service, name,
